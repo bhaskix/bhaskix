@@ -36,7 +36,10 @@ that does it, with the date.
 - [ ] **Trademark policy** — *lead*. **Not done as of 2026-11-01, past this section's date.**
       [GOVERNANCE.md](../GOVERNANCE.md) §5 promises it "before the
       first release", and no document has it yet. A short policy page and its link from GOVERNANCE
-      is enough; the decision is the lead's.
+      is enough; the decision is the lead's. **Drafted 2026-12-25**: [TRADEMARK.md](../TRADEMARK.md),
+      not in force, open for the two weeks GOVERNANCE §8 asks for, to 8 January 2027 at the
+      earliest. Its link from GOVERNANCE §5 lands when it is adopted. No trademark search has been
+      made, and [RFC 0002](rfc/0002-project-name.md) asks for one before the release.
 - [x] **The release note refreshed** — *2026-10-19*. Re-measured against TRACKER and that day's
       suite, and its three boot commands run from copies of the build; the next refresh is the week
       of the release.
