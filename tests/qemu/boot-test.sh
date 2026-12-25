@@ -1710,6 +1710,17 @@ else
     status=1
 fi
 
+# Two threads started on one CPU at once are two threads: the slot chosen for
+# the first is not given to the second while its stack is allocated.
+if grep -qaE "spawn race +two cpus started 32 threads on a third, two at a time, and 32 ran" "$LOG"; then
+    pass "two cpus starting threads on a third at once lost none of them"
+elif grep -qaE "spawn race +skipped, needs four cpus" "$LOG"; then
+    printf 'skip  the spawn race needs four cpus\n'
+else
+    fail "threads started at once were lost: $(grep -aoE 'spawn race .{0,140}' "$LOG" | head -1)"
+    status=1
+fi
+
 # Spawn-to-first-dispatch, bounded. Unlike the 50 us wakeup target above, this
 # one IS asserted: with spawn requesting a reschedule it measures in the low
 # thousands of microseconds, and without one it measured 446-500

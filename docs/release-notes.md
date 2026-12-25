@@ -268,6 +268,7 @@ not yet absence.
 | Defect | Closed |
 |---|---|
 | A Linux program that ended kept its place in the machine's table of 64 domains: the 45th command at a BusyBox prompt could not fork, and with the table full Bhaskix's own programs could not start either. A failed `execve` or `fork` kept one of the 16 a hosted system may have at once. And `kill` of a program started by `fork` and `execve`, as a shell starts every command, answered success and left it running | **2026-12-25**, found and fixed before the release: four gates, each seen red first |
+| Two programs started on one CPU at the same moment could be given one slot, and one of them never ran | **2026-12-25**, the day it was found: the slot is marked taken when it is chosen |
 | A hosted `fork` could be refused `ENOMEM` because one CPU had no room for another thread, while the others had | **2026-12-25**: every CPU is asked before a thread is refused |
 | A pipe between two commands at the hosted `sh` delivered nothing; a program whose standard input was a pipe was given the keyboard; and a write to a full pipe answered 0 bytes | **2026-12-25**, the day it was found: ends are counted, a reader and a writer wait for each other, and `SIGPIPE` is raised |
 | The kernel's own boot tests ended a domain by its slot number after it was already over, so a new domain in the slot could be ended instead: seen ending a hosted `fork`'s child, and very likely CI run 915's `sh: can't fork: Cannot allocate memory` | **2026-12-25**: an id names one incarnation of a slot |

@@ -4753,14 +4753,25 @@ fn adapter_bind_record() -> (u64, u64) {
 fn settled_process_record() -> [u64; bhaskix_personality::report::PROCESS_WORDS] {
     const TRIES: usize = 100;
     const STABLE: u32 = 3;
-    // Two seconds, which is longer than any probe here takes to end and short
-    // enough that a lane holding a hosted shell open pays it once.
-    const FINISHING: usize = 200;
-    for _ in 0..FINISHING {
-        if domain::linux_live() == 0 {
+    // **Five seconds without a process ending, not two seconds in all**
+    // (2026-12-25). Two was "longer than any probe here takes to end" until
+    // `/hosted` learned to make a hundred and sixty processes: on a slow disk
+    // the report was read while BusyBox was still running, and the slot it
+    // rightly held was called a leak. A probe that is getting somewhere is
+    // waited for, up to a minute; a lane holding a hosted shell open ends
+    // nothing, and pays the five seconds once.
+    const QUIET: u32 = 500;
+    const AT_MOST: u32 = 6_000;
+    let mut given_back = domain::reaped_and_waiting().0;
+    let mut quiet = 0;
+    for _ in 0..AT_MOST {
+        if domain::linux_live() == 0 || quiet >= QUIET {
             break;
         }
         time::sleep_micros(10_000);
+        let now = domain::reaped_and_waiting().0;
+        quiet = if now == given_back { quiet + 1 } else { 0 };
+        given_back = now;
     }
     let mut record = adapter_process_record();
     let mut stable = 0;
@@ -40167,6 +40178,145 @@ fn full_cpu_self_test(hhdm_base: u64, cpus: u32) -> bool {
     ok
 }
 
+/// Rounds [`spawn_race_self_test`] runs. Each leaves two stacks, which nothing
+/// reclaims, so this is a cost of 128 KiB a round.
+const RACE_ROUNDS: u32 = 16;
+/// The round the spawners may start, and how many of them have finished it.
+static RACE_ROUND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static RACE_SPAWNED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static RACE_REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Threads they started that ran.
+static RACE_RAN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The last round whose threads may end, and how many have.
+static RACE_LEAVE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static RACE_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// What the spawners start: a thread that says it ran, and stays until its
+/// round is over.
+///
+/// **It has to stay.** One that ended at once had run before its twin's stack
+/// was ready, so the twin wrote over a slot nobody needed, and the test passed
+/// with the defect in place.
+extern "C" fn race_started(round: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    RACE_RAN.fetch_add(1, Ordering::AcqRel);
+    while u64::from(RACE_LEAVE.load(Ordering::Acquire)) < round {
+        sched::yield_now();
+        core::hint::spin_loop();
+    }
+    RACE_LEFT.fetch_add(1, Ordering::AcqRel);
+    sched::exit()
+}
+
+/// Starts one thread on the last CPU each round, at the moment its twin does.
+extern "C" fn race_spawner(hhdm_base: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    let target = bhaskix_arch::percpu::online_count() - 1;
+    for round in 1..=RACE_ROUNDS {
+        while RACE_ROUND.load(Ordering::Acquire) < round {
+            core::hint::spin_loop();
+        }
+        let pinned = sched::SpawnOptions::new().pinned();
+        if sched::spawn_on_with(
+            target,
+            "raced",
+            race_started,
+            u64::from(round),
+            hhdm_base,
+            pinned,
+        )
+        .is_err()
+        {
+            RACE_REFUSED.fetch_add(1, Ordering::AcqRel);
+        }
+        RACE_SPAWNED.fetch_add(1, Ordering::AcqRel);
+    }
+    sched::exit()
+}
+
+/// Two CPUs starting a thread on a third at once start two threads.
+///
+/// `spawn_on_with` chooses a slot, allocates a stack with the runqueue
+/// unlocked, and fills the slot. Until 2026-12-25 nothing marked the slot
+/// chosen, so the second to fill it wrote over the first.
+fn spawn_race_self_test(hhdm_base: u64, cpus: u32) -> bool {
+    use core::sync::atomic::Ordering;
+
+    if cpus < 4 {
+        println!("\x1b[93m    spawn race     skipped, needs four cpus\x1b[0m");
+        return true;
+    }
+    for counter in [
+        &RACE_ROUND,
+        &RACE_SPAWNED,
+        &RACE_REFUSED,
+        &RACE_RAN,
+        &RACE_LEAVE,
+        &RACE_LEFT,
+    ] {
+        counter.store(0, Ordering::Release);
+    }
+    let mut spawners = [0u32; 2];
+    for (index, id) in spawners.iter_mut().enumerate() {
+        let cpu = index as u32 + 1;
+        let pinned = sched::SpawnOptions::new().pinned();
+        match sched::spawn_on_with(cpu, "racer", race_spawner, hhdm_base, hhdm_base, pinned) {
+            Ok(thread) => *id = thread,
+            Err(error) => {
+                // Lets a first one that did start run to its end.
+                RACE_ROUND.store(RACE_ROUNDS, Ordering::Release);
+                println!("\x1b[91m    spawn race     FAILED to start: {error:?}\x1b[0m");
+                return false;
+            }
+        }
+    }
+    let reached = |counter: &core::sync::atomic::AtomicU32, wanted: u32| {
+        for _ in 0..200 {
+            if counter.load(Ordering::Acquire) >= wanted {
+                return true;
+            }
+            wait_millis(1);
+        }
+        false
+    };
+    for round in 1..=RACE_ROUNDS {
+        RACE_ROUND.store(round, Ordering::Release);
+        // Each round's threads have run before the next, so the target never
+        // fills; one that was lost is waited for once and stays missing.
+        let started = reached(&RACE_SPAWNED, round * 2);
+        let refused = RACE_REFUSED.load(Ordering::Acquire);
+        let both = started && reached(&RACE_RAN, round * 2 - refused);
+        RACE_LEAVE.store(round, Ordering::Release);
+        if !both || !reached(&RACE_LEFT, round * 2 - refused) {
+            RACE_LEAVE.store(RACE_ROUNDS, Ordering::Release);
+            RACE_ROUND.store(RACE_ROUNDS, Ordering::Release);
+            break;
+        }
+    }
+    let _ = reached(&RACE_SPAWNED, RACE_ROUNDS * 2);
+    wait_millis(20);
+    let (started, refused, ran) = (
+        RACE_SPAWNED.load(Ordering::Acquire),
+        RACE_REFUSED.load(Ordering::Acquire),
+        RACE_RAN.load(Ordering::Acquire),
+    );
+    let left = sched::threads_present_exact(&spawners);
+    let ok = started == RACE_ROUNDS * 2 && refused == 0 && ran == started && left == 0;
+    if ok {
+        println!(
+            "    spawn race     two cpus started {started} threads on a third, two at a time, and \
+             {ran} ran"
+        );
+    } else {
+        println!(
+            "\x1b[91m    spawn race     FAILED: {started} started on one cpu two at a time, \
+             {refused} refused, {ran} ran; {left} spawner(s) still running\x1b[0m"
+        );
+    }
+    ok
+}
+
 /// Checks that work moves from a loaded CPU to idle ones.
 ///
 /// Every worker is created on CPU 0 on purpose. Nothing balances at creation
@@ -40434,6 +40584,7 @@ fn scheduling_self_test(hhdm_base: u64) -> bool {
 
     ok &= migration_self_test(hhdm_base, cpus);
     ok &= full_cpu_self_test(hhdm_base, cpus);
+    ok &= spawn_race_self_test(hhdm_base, cpus);
 
     // The migration workers are retired **by the test that spawned them**, and
     // it waits for them rather than sleeping over them -- see the note there.

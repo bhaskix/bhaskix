@@ -458,9 +458,20 @@ impl Thread {
     }
 }
 
+// One bit a slot in `RunQueue::reserved`.
+const _: () = assert!(MAX_THREADS_PER_CPU <= u8::BITS as usize);
+
 /// One CPU's runqueue.
 struct RunQueue {
     threads: [Option<Thread>; MAX_THREADS_PER_CPU],
+    /// Empty slots promised to a thread still being made, one bit each.
+    ///
+    /// A spawn chooses its slot, gives this lock up to allocate a stack, and
+    /// fills the slot under a second taking of it. Two CPUs may spawn here at
+    /// once, and a steal may bring a thread in between; without a mark each
+    /// could take the slot the other had chosen, and the thread written over
+    /// was gone. [`RunQueue::free_slot`] passes over what is marked.
+    reserved: u8,
     /// Index of the thread currently on this CPU.
     current: usize,
     /// Whether this CPU may preempt yet.
@@ -504,6 +515,7 @@ impl RunQueue {
     const fn new() -> Self {
         Self {
             threads: [const { None }; MAX_THREADS_PER_CPU],
+            reserved: 0,
             current: 0,
             started: false,
             min_vruntime: 0,
@@ -576,9 +588,25 @@ impl RunQueue {
         })
     }
 
-    /// First unused slot.
+    /// First slot neither used nor promised.
     fn free_slot(&self) -> Option<usize> {
-        self.threads.iter().position(Option::is_none)
+        self.threads
+            .iter()
+            .enumerate()
+            .position(|(slot, thread)| thread.is_none() && self.reserved & (1 << slot) == 0)
+    }
+
+    /// Promises the first free slot to a thread still being made. Ended by
+    /// [`Self::release_slot`], whether the thread was made or not.
+    fn reserve_slot(&mut self) -> Option<usize> {
+        let slot = self.free_slot()?;
+        self.reserved |= 1 << slot;
+        Some(slot)
+    }
+
+    /// Ends a promise [`Self::reserve_slot`] made.
+    fn release_slot(&mut self, slot: usize) {
+        self.reserved &= !(1 << slot);
     }
 
     /// Drops finished threads, freeing their slots.
@@ -1279,6 +1307,8 @@ pub fn spawn_on_with(
     // The slot is reserved under the lock, but the stack is allocated *outside*
     // it. Allocation needs the heap, and holding a runqueue lock across it
     // would order the two locks the opposite way round from every other path.
+    // **Reserved is a mark in the queue** since 2026-12-25; until then it was
+    // only an index this function remembered, and nobody else could see it.
     let (slot, floor) = {
         let mut queue = QUEUES[cpu as usize].lock();
 
@@ -1298,7 +1328,7 @@ pub fn spawn_on_with(
         }
 
         queue.reap_finished();
-        let Some(slot) = queue.free_slot() else {
+        let Some(slot) = queue.reserve_slot() else {
             return Err(SpawnError::QueueFull(cpu));
         };
         (slot, queue.min_vruntime)
@@ -1308,11 +1338,16 @@ pub fn spawn_on_with(
     // steps past the slot the bootstrap kernel stack already occupies.
     let id = NEXT_THREAD.fetch_add(1, Ordering::Relaxed) as u32;
 
-    // SAFETY: the stack slot is unique across all CPUs by construction, and
-    // page-table modification is still serialised — only the bootstrap CPU
-    // spawns threads.
-    let guarded =
-        unsafe { stack::allocate(hhdm_base, u64::from(id) + 1) }.map_err(SpawnError::NoStack)?;
+    // SAFETY: the stack slot is unique across all CPUs by construction, so no
+    // other caller maps these addresses, and `stack::allocate` maps them with
+    // the heap's lock held, so two CPUs spawning at once take turns.
+    let guarded = match unsafe { stack::allocate(hhdm_base, u64::from(id) + 1) } {
+        Ok(guarded) => guarded,
+        Err(error) => {
+            QUEUES[cpu as usize].lock().release_slot(slot);
+            return Err(SpawnError::NoStack(error));
+        }
+    };
 
     let mut context = Context::new();
     // SAFETY: `guarded.top` is one past a freshly mapped, page-aligned stack,
@@ -1331,6 +1366,7 @@ pub fn spawn_on_with(
     }
 
     let mut queue = QUEUES[cpu as usize].lock();
+    queue.release_slot(slot);
     queue.threads[slot] = Some(Thread {
         id,
         name,
@@ -7107,6 +7143,27 @@ mod tests {
         assert_eq!(queue.free_slot(), Some(3));
         queue.threads[1] = None;
         assert_eq!(queue.free_slot(), Some(1));
+    }
+
+    #[test]
+    fn a_promised_slot_is_given_to_nobody_else() {
+        let mut queue = with(&[State::Running, State::Ready]);
+        // Two spawns under way at once, as two CPUs make them.
+        let first = queue.reserve_slot();
+        let second = queue.reserve_slot();
+        assert_eq!((first, second), (Some(2), Some(3)));
+        // And a steal, which asks for a free slot the same way.
+        assert_eq!(queue.free_slot(), Some(4));
+        // One could not be made: its slot is anybody's again.
+        queue.release_slot(2);
+        assert_eq!(queue.free_slot(), Some(2));
+        // A queue whose every empty slot is promised is full.
+        while queue.reserve_slot().is_some() {}
+        assert_eq!(queue.free_slot(), None);
+        assert_eq!(
+            queue.reserved.count_ones() as usize,
+            MAX_THREADS_PER_CPU - 2
+        );
     }
 
     #[test]
