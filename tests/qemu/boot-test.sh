@@ -169,7 +169,7 @@ run_until() {
     # QEMU's own complaints are kept beside the serial log: a QEMU that will
     # not start says why on stderr and nowhere else, and that was being thrown
     # away -- see the empty-log diagnostic below.
-    timeout "$limit" qemu-system-x86_64 "$@" >/dev/null 2>"$logfile.qemu" &
+    timeout -k 10 "$limit" qemu-system-x86_64 "$@" >/dev/null 2>"$logfile.qemu" &
     local pid=$! waited=0
     while kill -0 "$pid" 2>/dev/null; do
         if grep -qF -- "$marker" "$logfile" 2>/dev/null; then

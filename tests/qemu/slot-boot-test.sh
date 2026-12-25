@@ -92,7 +92,7 @@ boot() {
     local log="$1" disk=()
     [[ ${2:-} == no-disk ]] || disk=(-drive "if=ide,index=3,format=raw,file=$DISK")
     : > "$log"
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
         -machine q35 -cpu max -smp 2 -m 256 -display none \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF_CODE" \
         -drive "if=pflash,unit=1,format=raw,file=$WORK/vars.fd" \

@@ -1400,6 +1400,10 @@ gates:
 # catches the whole class.
 	tools/check-fuzz-targets.sh
 	tools/check-one-machine.sh
+# A QEMU that will not stop when asked is stopped by force. One deadlocked in
+# its own shutdown on 2026-12-25 and held the whole suite for 38 minutes.
+	tools/check-qemu-stops.sh --self-test
+	tools/check-qemu-stops.sh
 # And watched refusing one, against a fixture that is wrong on purpose. The
 # real harnesses are correct, so the only way to see this go red is to keep a
 # wrong one -- making a real harness wrong to watch it fail is a change somebody

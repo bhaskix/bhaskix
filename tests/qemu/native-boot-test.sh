@@ -228,7 +228,7 @@ cp "$OVMF_VARS" "$WRITABLE_VARS"
 # legal (RFC 0021) but this lane's job is to prove the slid one.
 echo "booting the native loader under $(basename "$OVMF_CODE"), up to ${TIMEOUT}s..."
 start_tpm
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu max -smp 4 -m 256 -display none \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,unit=1,format=raw,file=$WRITABLE_VARS" \
@@ -681,7 +681,7 @@ restore_kernel() { cp "$KERNEL" "$ESP/bhaskix/kernel" 2>/dev/null; }
 tpm_boot() {
     cp "$OVMF_VARS" "$WRITABLE_VARS"
     start_tpm
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
         -machine q35 -cpu max -smp 4 -m 256 -display none \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF_CODE" \
         -drive "if=pflash,unit=1,format=raw,file=$WRITABLE_VARS" \
@@ -702,7 +702,7 @@ trap 'restore_kernel; stop_tpm' EXIT
 cp "$OVMF_VARS" "$WRITABLE_VARS"
 NEGATIVE_LOG=$(mktemp)
 start_tpm
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -m 256 -display none \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,unit=1,format=raw,file=$WRITABLE_VARS" \
@@ -748,7 +748,7 @@ if [[ "${BHASKIX_TPM:-0}" != 1 ]]; then
         local log
         log=$(mktemp)
         cp "$OVMF_VARS" "$WRITABLE_VARS"
-        timeout "$TIMEOUT" qemu-system-x86_64 \
+        timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
             -machine q35 -cpu max -m 256 -display none \
             -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF_CODE" \
             -drive "if=pflash,unit=1,format=raw,file=$WRITABLE_VARS" \

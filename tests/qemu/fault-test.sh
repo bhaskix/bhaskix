@@ -149,7 +149,7 @@ status=0
 run_until() {
     local logfile="$1" expected="$2" limit="$3"; shift 3
     : > "$logfile"
-    timeout "$limit" qemu-system-x86_64 "$@" >/dev/null 2>&1 &
+    timeout -k 10 "$limit" qemu-system-x86_64 "$@" >/dev/null 2>&1 &
     local pid=$! waited=0 outcome=1
     while kill -0 "$pid" 2>/dev/null; do
         # Every expected line, not just the first. The exception report is

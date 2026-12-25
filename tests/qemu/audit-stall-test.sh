@@ -52,7 +52,9 @@ cp build/domain-disk.img "$WORK/domain.img"
 echo "booting with bin/auditd told to drain nothing, up to ${TIMEOUT}s..."
 # The machine is devices.sh's, as every lane's is: `check-one-machine.sh`
 # refuses a device declared anywhere else.
-qemu-system-x86_64 -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
+# Its limit is past the wait below, which is what ends an ordinary run.
+timeout -k 10 "$((TIMEOUT + 30))" qemu-system-x86_64 -M "$MACHINE" \
+    -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
     "${IOMMU_ARGS[@]}" \
     -drive "file=$REPO_ROOT/build/initrd.tar,format=raw,if=none,id=disk0,readonly=on" \
     -drive "file=$WORK/domain.img,format=raw,if=none,id=disk1" \

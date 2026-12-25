@@ -216,7 +216,7 @@ boot() {
     cp -r "$bundle/bhaskix" "$esp/bhaskix"
     cp "$WORK/signed-1/boot.sig" "$esp/bhaskix/boot.sig"
     cp "$vars" "$WORK/run-vars.fd"
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
         -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
         -global ICH9-LPC.disable_s3=1 -cpu max -smp 2 -m 512M -display none \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$CODE" \

@@ -413,7 +413,7 @@ fi
 # could say whether it was near the limit or nowhere near it.
 SHELL_STARTED_MS=$(date +%s%3N)
 PROMPT_MS=0
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
     "${IOMMU_ARGS[@]}" \
     -drive "file=$REPO_ROOT/build/initrd.tar,format=raw,if=none,id=disk0,readonly=on" \

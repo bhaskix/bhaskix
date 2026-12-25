@@ -45,7 +45,7 @@ fail() { printf '\033[1;31mFAIL\033[0m  %s\n' "$1"; }
 
 echo "booting and typing at its keyboard, up to ${TIMEOUT}s..."
 
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
     "${IOMMU_ARGS[@]}" \
     -drive "file=$DISK,format=raw,if=none,id=disk0,readonly=on" \

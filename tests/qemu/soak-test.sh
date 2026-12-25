@@ -91,7 +91,7 @@ boot() {
     # than either serialising the whole soak or letting two machines write one
     # disk and reporting the result against the kernel.
     cp "$DOMAIN_DISK" "$WORK/disk-$1.img"
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
         -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
         -drive "file=$DISK,format=raw,if=none,id=disk0,readonly=on" \
         -drive "file=$WORK/disk-$1.img,format=raw,if=none,id=disk1" \

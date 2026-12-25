@@ -58,7 +58,7 @@ qemu_tpm_args "$TPM_DIR/swtpm.sock"
 
 SERIAL="$WORK/serial.log"
 MONITOR="$WORK/monitor.sock"
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -machine q35 -cpu max -smp 4 -m "$MEMORY_MIB" -display none \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,unit=1,format=raw,file=$WORK/vars.fd" \

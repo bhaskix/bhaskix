@@ -127,7 +127,7 @@ qemu_device_list disks
 
 mkfifo "$FIFO"
 echo "booting with busybox=sh, up to ${TIMEOUT}s..."
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
     -drive "file=$REPO_ROOT/build/initrd.tar,format=raw,if=none,id=disk0,readonly=on" \
     -drive "file=$REPO_ROOT/build/domain-disk.img,format=raw,if=none,id=disk1" \

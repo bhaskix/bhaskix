@@ -82,7 +82,7 @@ boot_and_type() {
     local fifo="$WORK/fifo"
     rm -f "$fifo"
     mkfifo "$fifo"
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
         -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
         "${IOMMU_ARGS[@]}" \
         -drive "file=$REPO_ROOT/build/initrd.tar,format=raw,if=none,id=disk0,readonly=on" \

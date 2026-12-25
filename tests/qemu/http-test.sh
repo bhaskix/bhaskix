@@ -63,7 +63,7 @@ rm -f "$REPO_ROOT/build/sata-disk.img" "$REPO_ROOT/build/domain-disk.img"
 make -C "$REPO_ROOT" build/sata-disk.img build/domain-disk.img >/dev/null 2>&1 || true
 
 echo "booting, up to ${TIMEOUT}s..."
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
     "${IOMMU_ARGS[@]}" \
     -drive "file=$INITRD,format=raw,if=none,id=disk0,readonly=on" \

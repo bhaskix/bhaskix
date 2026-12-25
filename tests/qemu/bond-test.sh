@@ -63,7 +63,7 @@ rm -f "$REPO_ROOT/build/sata-disk.img"
 make -C "$REPO_ROOT" build/sata-disk.img >/dev/null 2>&1 || true
 
 echo "booting with two ports, up to ${TIMEOUT}s..."
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout -k 10 "$TIMEOUT" qemu-system-x86_64 \
     -M "$MACHINE" -cpu "${QEMU_CPU:-max}" -smp "${QEMU_SMP:-4}" -m 256M \
     "${IOMMU_ARGS[@]}" \
     -drive "file=$REPO_ROOT/build/initrd.tar,format=raw,if=none,id=disk0,readonly=on" \
