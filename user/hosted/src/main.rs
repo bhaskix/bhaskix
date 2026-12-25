@@ -62,6 +62,10 @@ mod nr {
     pub const WAIT4: u64 = 61;
     /// `kill(pid, signal)`.
     pub const KILL: u64 = 62;
+    /// `socket(family, type, protocol)`.
+    pub const SOCKET: u64 = 41;
+    /// `bind(fd, address, length)`.
+    pub const BIND: u64 = 49;
 }
 
 /// `open` flags, from this machine's own headers.
@@ -80,6 +84,8 @@ mod open {
     /// commit demonstrably happening on every one. The note is retired and
     /// the measurement that retired it is in TRACKER §3.
     pub const CREAT: u64 = 0o100;
+    /// Close on `execve`.
+    pub const CLOEXEC: u64 = 0o2_000_000;
     /// Truncate to nothing on open, which is what `>` means.
     pub const TRUNC: u64 = 0o1000;
 }
@@ -265,6 +271,10 @@ extern "C" fn hosted_main(stack: *const u64) -> ! {
         // Started by [`kill_a_program_that_execed`], as the program to kill.
         linger();
     }
+    if argc == 2 {
+        // Started by [`share_files_with_children`], only to have been exec'd.
+        syscall(nr::EXIT_GROUP, 0, 0, 0);
+    }
     let mut at = 1usize;
 
     line.put(b" args");
@@ -370,6 +380,7 @@ extern "C" fn hosted_main(stack: *const u64) -> ! {
     refuse_and_leave_nothing();
     kill_a_program_that_execed();
     outlive_the_domain_table();
+    share_files_with_children();
     pipe_between_processes();
 
     // **RFC 0068's demonstration: run a command through somebody else's
@@ -595,9 +606,8 @@ fn kill_a_program_that_execed() {
         return;
     }
     // Its byte says the exec happened and the new program runs. This end of the
-    // pipe stays open until then: the adapter does not count the child's copy
-    // of a pipe's end, so closing this one reads as end of file (filed
-    // 2026-12-25).
+    // pipe stays open until then because the adapter did not count the child's
+    // copy of a pipe's end when this was written; it has since 2026-12-25.
     let mut up = [0u8; 1];
     let read = syscall(nr::READ, u64::from(ends[0]), up.as_mut_ptr() as u64, 1);
     syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
@@ -650,6 +660,154 @@ fn status_of(child: u64) -> u64 {
 fn a_moment() {
     let fifty_ms = [0u64, 50_000_000];
     syscall(nr::NANOSLEEP, fifty_ms.as_ptr() as u64, 0, 0);
+}
+
+/// Whether `file`, open on `/inner`, can still be read.
+fn still_reads(file: u64) -> bool {
+    let mut byte = [0u8];
+    syscall(nr::READ, file, byte.as_mut_ptr() as u64, 1) == 1
+}
+
+/// Forks a child that runs `act` and exits with what it answers.
+fn fork_to(act: impl FnOnce() -> u64) -> u64 {
+    let child = syscall(nr::FORK, 0, 0, 0);
+    if child == 0 {
+        syscall(nr::EXIT_GROUP, act(), 0, 0);
+    }
+    if (child as i64) < 0 { 0 } else { child }
+}
+
+/// A UDP socket bound to `port` of any address, or the `errno`.
+fn bound_to(port: u16) -> Result<u64, u64> {
+    let socket = syscall(nr::SOCKET, 2, 2, 0);
+    if (socket as i64) < 0 {
+        return Err(socket.wrapping_neg());
+    }
+    // `struct sockaddr_in`: the family, then the port, most significant first.
+    let mut address = [0u8; 16];
+    address[0] = 2;
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    let bound = syscall(nr::BIND, socket, address.as_ptr() as u64, 16);
+    if bound == 0 {
+        return Ok(socket);
+    }
+    syscall(nr::CLOSE, socket, 0, 0);
+    Err(bound.wrapping_neg())
+}
+
+/// **A file stays open until every process sharing it has closed it.**
+///
+/// `fork` copies the descriptors and not what they name. `bin/linuxd` asked
+/// only the process that was closing whether it was the last to hold a file,
+/// so a child's `close` took the file from its parent, and a child that merely
+/// ended took its parent's socket. Found by reading, 2026-12-25.
+fn share_files_with_children() {
+    const FILE: &[u8] = b"/inner\0";
+    const PORT: u16 = 7791;
+    const IN_USE: u64 = 98;
+    /// More than `bin/linuxd` can hold open at once, in every process.
+    const LEFT_OPEN: u64 = 40;
+
+    let open_one = |flags| syscall(nr::OPEN, FILE.as_ptr() as u64, open::RDONLY | flags, 0);
+    let mut line = Line::new();
+    line.put(b"hosted shared ");
+    let mut wrong = 0u64;
+
+    // **Each has a file of its own**, opened after the last one's was closed:
+    // with one between them the first to go wrong decided the rest.
+    //
+    // The parent's file, after a child: 1, closed it; 2, ended holding it; 128,
+    // became another program, with the file marked to be closed when it did.
+    for (number, flags) in [(1, 0), (2, 0), (128, open::CLOEXEC)] {
+        let file = open_one(flags);
+        let child = fork_to(|| match number {
+            1 => syscall(nr::CLOSE, file, 0, 0),
+            2 => 0,
+            _ => {
+                const SELF: &[u8] = b"/hosted\0";
+                let argv = [SELF.as_ptr() as u64, SELF.as_ptr() as u64, 0];
+                let envp = [0u64];
+                syscall(
+                    nr::EXECVE,
+                    SELF.as_ptr() as u64,
+                    argv.as_ptr() as u64,
+                    envp.as_ptr() as u64,
+                );
+                1
+            }
+        });
+        if status_of(child) != 0 || !still_reads(file) {
+            wrong |= number;
+        }
+        syscall(nr::CLOSE, file, 0, 0);
+    }
+
+    // The child's, after its parent: 4, closed it; 8, put something else in its
+    // place with `dup2`.
+    for number in [4, 8] {
+        let shared = open_one(0);
+        let reads = fork_to(|| {
+            a_moment();
+            u64::from(!still_reads(shared))
+        });
+        if number == 8 {
+            syscall(DUP2, 1, shared, 0);
+        } else {
+            syscall(nr::CLOSE, shared, 0, 0);
+        }
+        if status_of(reads) != 0 {
+            wrong |= number;
+        }
+        if number == 8 {
+            syscall(nr::CLOSE, shared, 0, 0);
+        }
+    }
+
+    // 16: what a process leaves open when it ends is given back.
+    for _ in 0..LEFT_OPEN {
+        if status_of(fork_to(|| u64::from((open_one(0) as i64) < 0))) != 0 {
+            wrong |= 16;
+            break;
+        }
+    }
+
+    // A socket, after a child: 32, closed it; 64, ended holding it. Its port is
+    // still taken. Then the parent closes it, and the port is free.
+    for (number, port) in [(32, PORT), (64, PORT + 1)] {
+        let Ok(socket) = bound_to(port) else {
+            wrong |= number;
+            continue;
+        };
+        let child = fork_to(|| {
+            if number == 32 {
+                syscall(nr::CLOSE, socket, 0, 0)
+            } else {
+                0
+            }
+        });
+        let kept = status_of(child) == 0 && bound_to(port) == Err(IN_USE);
+        syscall(nr::CLOSE, socket, 0, 0);
+        let again = bound_to(port);
+        if let Ok(again) = again {
+            syscall(nr::CLOSE, again, 0, 0);
+        }
+        if !kept || again.is_err() {
+            wrong |= number;
+        }
+    }
+
+    if wrong == 0 {
+        line.put(b"ok: a file and a socket outlived a child's close, end and execve, ");
+        line.number(LEFT_OPEN);
+        line.put(b" left open were given back\n");
+    } else {
+        line.put(b"WRONG: arrangements ");
+        line.number(wrong);
+        line.put(
+            b" (1 child closed, 2 ended, 128 execed; 4 parent closed, 8 dup2; 16 left open; socket: 32 closed, 64 ended)\n",
+        );
+    }
+    line.flush();
 }
 
 /// How many bytes [`pipe_between_processes`] sends through one pipe: about ten

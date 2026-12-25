@@ -5223,22 +5223,31 @@ fn count_descriptor(entry: &bhaskix_personality::file::Entry) {
     }
 }
 
-/// Closes every pipe end a process that is over still holds -- as Linux closes
-/// every descriptor -- so whoever is at the other end is told.
+/// Whether no live process names what `entry` named, now its row is gone.
+fn unheld(entry: &bhaskix_personality::file::Entry) -> bool {
+    processes().holders(entry) == 0
+}
+
+/// Closes every descriptor a process that is over still holds, as Linux does:
+/// whoever is at the other end of a pipe is told, and a file or a socket goes
+/// back unless another process shares it.
 ///
-/// Each row is taken out as it is closed, so the second of this function's two
-/// callers finds none.
-fn close_pipes_of(domain: u32) {
+/// **Files too, since 2026-12-25.** They used to be left, on the reasoning that
+/// `close` returns them and a process that dies holding one costs a slot of
+/// thirty-two. A child that inherits a file and exits is the ordinary case, and
+/// once its parent's `close` waits for it, it has to let go.
+///
+/// Each row is taken out before it is asked about, so the second of this
+/// function's two callers -- `note_exit`, then `FORGET` when the slot is reused
+/// -- finds none. A slot given back twice would be taken from whoever has it
+/// by then, which is how a live program once lost its socket.
+fn close_descriptors_of(domain: u32) {
     for number in 0..bhaskix_personality::file::MAX_DESCRIPTORS as i32 {
         let Some(process) = live_process(domain) else {
             return;
         };
-        let pipe = process
-            .descriptors
-            .get(number)
-            .is_some_and(|entry| entry.kind == Kind::Pipe);
-        if pipe && let Ok(entry) = process.descriptors.close(number) {
-            give_back_descriptor(entry, false, domain);
+        if let Ok(entry) = process.descriptors.close(number) {
+            give_back_descriptor(entry, unheld(&entry), domain);
         }
     }
 }
@@ -7506,10 +7515,10 @@ fn answer_recvfrom(request: &PersonalityCall) -> Answer {
 /// to be added to only one of them.
 ///
 /// `last` is the caller's answer to "does any surviving row still name this
-/// handle", which `Descriptors::holders` decides. It is a parameter rather
-/// than a question asked here because the two callers learn it at different
-/// moments: `close` after removing one row, `close_on_exec` after removing one
-/// of possibly several.
+/// handle, **in any process**", which [`unheld`] decides. It is a parameter
+/// rather than a question asked here because the callers learn it at different
+/// moments: `close` after removing one row, `close_on_exec` after removing
+/// several.
 fn give_back_descriptor(entry: bhaskix_personality::file::Entry, last: bool, domain: u32) {
     use bhaskix_personality::file::Kind;
 
@@ -7648,8 +7657,7 @@ fn answer_close(request: &PersonalityCall) -> Answer {
             // this one is the directory the kernel granted this program at
             // boot. One hosted `close(dirfd)` would take every hosted
             // process's filesystem away for the life of the machine.
-            let last = process.descriptors.holders(&entry) == 0;
-            give_back_descriptor(entry, last, request.domain);
+            give_back_descriptor(entry, unheld(&entry), request.domain);
             // And no set watches it any longer.
             epoll::forget_descriptor(request.domain, descriptor);
             Answer::ok(0)
@@ -7712,23 +7720,11 @@ fn answer_dup(request: &PersonalityCall) -> Answer {
             if let Some(entry) = process.descriptors.get(descriptor) {
                 count_descriptor(entry);
             }
-            if let Some(entry) = displaced
-                && entry.kind == Kind::Pipe
-            {
-                give_back_descriptor(entry, false, request.domain);
-            }
             // Whatever `to` named is closed silently, which is `dup2`'s
-            // contract -- and its capability goes with it unless another
-            // descriptor still names the same file.
-            if let Some(entry) = displaced
-                && process.descriptors.holders(&entry) == 0
-                && matches!(
-                    entry.kind,
-                    bhaskix_personality::file::Kind::File
-                        | bhaskix_personality::file::Kind::Directory
-                )
-            {
-                release_file_slot(entry.handle);
+            // contract -- and what it held goes with it, unless another
+            // descriptor still names the same thing.
+            if let Some(entry) = displaced {
+                give_back_descriptor(entry, unheld(&entry), request.domain);
             }
             Answer::ok(descriptor as u64)
         }
@@ -7904,13 +7900,9 @@ fn note_exit(domain: u32, exit: Exit) {
     // which is exactly the failure shape a shared adapter produces
     // (RFC 0031 I5).
     //
-    // Files are not released here and that is not an oversight: a file's slot
-    // is per-open and `close` returns it, and a hosted process that dies
-    // holding one leaks a slot from a pool of thirty-two rather than a
-    // service's scarce table. Recorded as a difference rather than made
-    // uniform, because the two pools are not the same size or the same kind.
-    release_sockets_of(domain);
-    close_pipes_of(domain);
+    // Files go back here too since 2026-12-25 -- see `close_descriptors_of`.
+    release_waits_of(domain);
+    close_descriptors_of(domain);
 
     // SAFETY: single-threaded by construction, as elsewhere here.
     let processes = processes();
@@ -7962,17 +7954,13 @@ fn child_ended(child: u32, parent: u32) {
     }
 }
 
-/// Gives back every socket a domain still holds.
+/// Forgets whatever a domain that is over was waiting on, and what only it
+/// could name: its `epoll` sets, its counters, its threads.
 ///
 /// Called from both ways a hosted process can stop mattering: `note_exit`, for
-/// one that exits, and the `FORGET` message, for one killed from outside. It
-/// was inside `note_exit` alone until RFC 0058, which is why a killed domain
-/// kept its socket.
-///
-/// **The last holder only.** A descriptor duplicated by `dup` names the same
-/// capability, and releasing on the first of them would take the socket from
-/// the second.
-fn release_sockets_of(domain: u32) {
+/// one that exits, and the `FORGET` message, for one killed from outside. Its
+/// descriptors are [`close_descriptors_of`]'s, straight after.
+fn release_waits_of(domain: u32) {
     // Its `epoll` sets, which are this program's memory rather than a
     // service's, but are held by the domain all the same -- RFC 0086 step 4.
     epoll::forget_domain(domain);
@@ -7981,59 +7969,6 @@ fn release_sockets_of(domain: u32) {
     threads().forget_domain(domain);
     fork_fp_forget(domain);
     vfork_forget(domain);
-    // **Looked up, not admitted** (2026-10-31). `process_for` admits a record
-    // when it finds no live one, and `FORGET` reaches here for a domain whose
-    // process has often already ended -- so this made a stray record, reaped a
-    // few lines later in `forget`, costing a pid number and an admission each
-    // time. `forget` had been corrected the same way for itself.
-    let Some(process) = live_process(domain) else {
-        return;
-    };
-    for descriptor in 0..bhaskix_personality::file::MAX_DESCRIPTORS {
-        let Ok(number) = i32::try_from(descriptor) else {
-            break;
-        };
-        let Some(entry) = process.descriptors.get(number).copied() else {
-            continue;
-        };
-        // **A stream's handle is not a datagram slot** -- RFC 0086 step 3b.
-        // It is an index into `stream.rs`'s table, the first stream's is 0,
-        // and releasing "datagram slot 0" is a `CALL` on this program's own
-        // endpoint: the adapter waiting for itself, for ever. That is how the
-        // first hosted stream probe to exit took every hosted program down.
-        if stream::is_stream(&entry) {
-            if process.descriptors.holders(&entry) == 1 {
-                stream::close(&entry);
-            }
-            if let Some(process) = live_process(domain)
-                && let Some(entry) = process.descriptors.get_mut(number)
-            {
-                entry.handle = u64::MAX;
-            }
-            continue;
-        }
-        if entry.kind == bhaskix_personality::file::Kind::Socket
-            && entry.handle != u64::MAX
-            && process.descriptors.holders(&entry) == 1
-        {
-            release_socket_slot(entry.handle);
-            // **Forgotten as well as released, or the second caller releases it
-            // again.** This runs from two places now -- `note_exit` when a
-            // process exits, and `FORGET` when its slot is reused -- and a
-            // record that survives the first is walked again by the second. The
-            // slot is reused between them, so the second release closes a
-            // socket belonging to whoever holds it now: a live program losing
-            // its network because a dead one was cleaned up twice.
-            //
-            // Found by the socket probe answering `EADDRINUSE` on the boot
-            // after this function gained its second caller.
-            if let Some(process) = live_process(domain)
-                && let Some(entry) = process.descriptors.get_mut(number)
-            {
-                entry.handle = u64::MAX;
-            }
-        }
-    }
 }
 
 /// Wakes a process parked in `wait4`, if that is where it is.
@@ -8669,9 +8604,19 @@ fn answer_execve(request: &PersonalityCall) -> (u64, Answer) {
             // row still names the handle, which is the part `dup` makes
             // impossible for a caller to work out for itself.
             // The old domain is the one an `epoll` set was made by.
+            // It answers for this process alone, so another that shares the
+            // file is asked about after -- a vfork child that execs is the
+            // ordinary case, and its parent keeps the file.
+            let mut closed = [None; bhaskix_personality::file::MAX_DESCRIPTORS];
+            let mut rows = closed.iter_mut();
             process.exec_into(child, generation, drawn_base(), |entry, last| {
-                give_back_descriptor(entry, last, from);
+                if let Some(row) = rows.next() {
+                    *row = Some((entry, last));
+                }
             });
+            for (entry, last) in closed.into_iter().flatten() {
+                give_back_descriptor(entry, last && unheld(&entry), from);
+            }
             // **A vfork parent held for this process is let go** -- RFC 0099:
             // it has exec'd, which is the first of the two things vfork waits for.
             release_vfork(pid);
@@ -9224,8 +9169,8 @@ fn forget(domain: u32) {
     // Late rather than never: this arrives when the slot is reused, so
     // a socket held by a domain killed and not replaced stays held.
     // That bound is stated in RFC 0058 rather than rounded to "fixed".
-    release_sockets_of(domain);
-    close_pipes_of(domain);
+    release_waits_of(domain);
+    close_descriptors_of(domain);
     // And any timed wait it was parked in -- see `abandon_timed_wait`.
     abandon_timed_wait(domain, None);
     abandon_held(domain, None);

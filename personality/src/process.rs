@@ -720,6 +720,26 @@ impl Processes {
         false
     }
 
+    /// How many descriptors name what `like` names, in every live process.
+    ///
+    /// **`fork` is what makes one table's count wrong.** A child's table is a
+    /// copy, naming the same files and sockets through the same capabilities,
+    /// so [`Descriptors::holders`](crate::file::Table::holders) answers "is
+    /// this the last" for one process and not for the machine. `bin/linuxd`
+    /// asked it that way until 2026-12-25: a child closing a file it had
+    /// inherited took it from its parent.
+    ///
+    /// A process that has ended holds nothing, whatever its record still says.
+    #[must_use]
+    pub fn holders(&self, like: &crate::file::Entry) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|process| process.state == State::Live)
+            .map(|process| process.descriptors.holders(like))
+            .sum()
+    }
+
     /// The live members of a process group, written into `out`.
     ///
     /// **Written out rather than returned as an iterator**, because the caller
@@ -1436,6 +1456,38 @@ mod tests {
             parent.descriptors.get(3).map(|e| e.handle),
             "an inherited descriptor names the same open file"
         );
+    }
+
+    /// A child's `close` is not the last one while its parent has the file.
+    #[test]
+    fn a_file_is_held_until_every_process_that_shares_it_lets_go() {
+        let mut processes = Processes::new();
+        let parent = processes.admit(0, 3, 1).expect("room");
+        let child = processes.admit(parent, 4, 1).expect("room");
+        let file = {
+            let record = processes.by_pid_mut(parent).expect("admitted");
+            record.descriptors = table_with(false);
+            *record.descriptors.get(3).expect("the file")
+        };
+        let copy = processes
+            .by_pid(parent)
+            .expect("admitted")
+            .fork_into(child, 4, 1);
+        *processes.by_pid_mut(child).expect("admitted") = copy;
+        assert_eq!(processes.holders(&file), 2);
+
+        let record = processes.by_pid_mut(child).expect("admitted");
+        record.descriptors.close(3).expect("open");
+        assert_eq!(
+            record.descriptors.holders(&file),
+            0,
+            "the child's own answer"
+        );
+        assert_eq!(processes.holders(&file), 1, "and the machine's");
+
+        // One that has ended holds nothing, though its record keeps its rows.
+        processes.ended(parent, Exit::Status(0)).expect("live");
+        assert_eq!(processes.holders(&file), 0);
     }
 
     #[test]

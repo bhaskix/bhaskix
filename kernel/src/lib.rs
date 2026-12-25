@@ -16975,7 +16975,7 @@ fn killed_domain_gives_its_socket_back(hhdm_base: u64, cpus: u32) -> bool {
     // **What `process_for` did, on every boot rather than only a failing one.**
     // It is not a lookup: it admits a fresh record when none matches
     // `(domain, generation)`, so "no record" and "a record" are the same answer
-    // to every caller, and `release_sockets_of` walking one admitted a moment
+    // to every caller, and `close_descriptors_of` walking one admitted a moment
     // earlier releases nothing and reports success. Printed unconditionally
     // because a number that only appears on the boot that fails has no
     // baseline to be compared against -- which is exactly how this gate came to

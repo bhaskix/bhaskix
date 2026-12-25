@@ -4638,6 +4638,14 @@ else
         fail "ended hosted processes keep their domains: $(grep -aoE 'hosted many .{0,80}' "$LOG" | head -1)"
         status=1
     fi
+    # `fork` copies descriptors, not what they name: a child's close, or its
+    # end, takes nothing from its parent.
+    if grep -qF "hosted shared ok: a file and a socket outlived a child's close, end and execve, 40 left open were given back" "$LOG"; then
+        pass "a file and a socket stayed open until every process sharing them had closed them"
+    else
+        fail "descriptors shared across a fork: $(grep -aoE 'hosted shared .{0,200}' "$LOG" | head -1)"
+        status=1
+    fi
     # A pipe as a shell makes one: across a fork, onto standard input and
     # output, with a slow writer, a slow reader, two readers and none.
     if grep -qF "hosted pipes ok: 5000 bytes each way between processes" "$LOG"; then

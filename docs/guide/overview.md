@@ -19,7 +19,7 @@ how it differs from what you may know.
 ## What it does today
 
 Each of these is checked on every boot by the machine itself, in the boot
-report, or by the project's test suite (2,809 checks and 1,547 host tests in
+report, or by the project's test suite (2,811 checks and 1,548 host tests in
 one run on 2026-12-25, the checks counted as the README counts them; 2,718 and
 1,538 on 2026-11-06; 2,314 and 1,450 on 2026-10-29, by the tracker's narrower
 count of `ok` lines):

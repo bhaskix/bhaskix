@@ -130,7 +130,7 @@ pub mod report {
     /// **Because `process_for` is not a lookup and the boot never said so.**
     /// It admits a fresh record when none matches `(domain, generation)`, so
     /// "no record for this domain" and "here is a record for this domain" are
-    /// the same answer to every caller — and `release_sockets_of` walking a
+    /// the same answer to every caller — and `close_descriptors_of` walking a
     /// record admitted a moment earlier releases nothing and reports success.
     /// That path was written down as a suspect in the socket-reclaim hunt days
     /// before anything could see it happen.
