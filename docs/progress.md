@@ -11,7 +11,7 @@
 | | |
 |---|---|
 | RFCs accepted | **70** |
-| RFCs open | 29 |
+| RFCs open | 30 |
 | RFCs closed without shipping | 2 |
 | Milestone rows done | **92 of 95** |
 | Phase 2 bullets done | **13 of 13** |
@@ -126,6 +126,7 @@ gantt
     RFC 0026 The telemetry plane :done, r0026, 2026-08-17, 1d
     RFC 0034 The adoption case and the claims it would commit... :active, r0034, 2026-08-23, 2026-12-25
     RFC 0040 Where cryptography comes from :active, r0040, 2026-08-22, 2026-12-25
+    RFC 0102 One year one appliance :active, r0102, 2026-12-25, 2026-12-25
     section Kernel
     RFC 0002 Project name — Bhaskix :done, r0002, 2026-08-03, 1d
     RFC 0004 Operational technology as the first target... :active, r0004, 2026-08-03, 2026-12-25
@@ -208,6 +209,7 @@ gantt
 | 0088 | A clock a process reads itself | 2026-10-02 |
 | 0091 | A boot its owner signed | 2026-10-12 |
 | 0100 | An update that cannot go back | 2026-10-31 |
+| 0102 | One year one appliance | 2026-12-25 |
 
 ## Annexes
 

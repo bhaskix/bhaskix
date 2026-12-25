@@ -46,7 +46,7 @@ bhaskixboot.efi: OK
 They are not signed, and anyone able to replace a file could replace its sum
 too. The release note says [why](../release-notes.md#what-it-does-not-do).
 
-> **Before 29 November 2026** the release is not published yet. Build the same
+> **Before 26 January 2027** the release is not published yet. Build the same
 > two files from source instead — `tools/setup-dev.sh`, then
 > `make iso boot/bhaskixboot/target/x86_64-unknown-uefi/release/bhaskixboot.efi`
 > — and find them at `build/bhaskix.iso` and

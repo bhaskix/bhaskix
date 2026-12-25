@@ -5,7 +5,7 @@
 This is the packet for **criterion R6**: *the design documents reviewed by two
 people who did not write them*. It is Phase 0's own exit criterion and it has
 been unmet since Phase 0 — recorded openly in
-[roadmap.md](roadmap.md#first-release--29-november-2026) rather than quietly
+[roadmap.md](roadmap.md#first-release--26-january-2027) rather than quietly
 dropped.
 
 If you are considering reviewing, this page is written to let you decide in five

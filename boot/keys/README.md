@@ -2,7 +2,7 @@
 
 **Empty of keys until the project lead runs the key ceremony** ([RFC 0091](../../docs/rfc/0091-a-boot-its-owner-signed.md)
 step 6, [docs/release-keys.md](../../docs/release-keys.md)). Nothing in a release is signed by the
-project until then; the 29 Nov preview's loader trusts no key, by the lead's decision of 2026-10-29.
+project until then; the 26 January preview's loader trusts no key, by the lead's decision of 2026-10-29.
 
 What the ceremony's `export` puts here, and nothing else:
 

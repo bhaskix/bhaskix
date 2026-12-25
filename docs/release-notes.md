@@ -2,8 +2,8 @@
 
 # Bhaskix — first release
 
-**Status: DRAFT.** Written 2026-08-30 for the release dated **29 November 2026**
-([roadmap.md](roadmap.md#first-release--29-november-2026), criterion R7),
+**Status: DRAFT.** Written 2026-08-30 for the release dated ~~29 November 2026~~ **26 January 2027** (the lead, 2026-12-25)
+([roadmap.md](roadmap.md#first-release--26-january-2027), criterion R7),
 **refreshed 2026-10-08 and again 2026-10-19**, and its stale figures and
 statuses on 2026-10-31, the day of a release rehearsal, and on 2026-11-01 its
 defects recounted, its boot commands re-run and its remaining 2026-10-19 figures
@@ -370,7 +370,7 @@ reviewed by two people who did not write them. **As of 2026-11-01 that is
 unmet** (and was on 2026-10-19), and it is Phase 0's own exit criterion, unmet since Phase 0. The
 review packet is [review-guide.md](review-guide.md), about 3½ hours of reading.
 
-If it is still unmet on 29 November, the release ships and says so. A preview
+If it is still unmet on 26 January, the release ships and says so. A preview
 reviewed by one person is a truthful thing to publish and a dishonest thing to
 dress up.
 

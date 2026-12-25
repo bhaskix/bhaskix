@@ -15,7 +15,7 @@ Every milestone has an exit criterion that a stranger can verify by running a co
 **One exception, set deliberately by the project lead: the first release has a date.** A release is
 not an engineering milestone — it is a decision to stop and publish what exists — and a dated one
 forces the questions a date is good at forcing: what is in, what is out, and what the honest gaps
-are on the day. See [First release](#first-release--29-november-2026) below. The scope is written to
+are on the day. See [First release](#first-release--26-january-2027) below. The scope is written to
 fit the date rather than the date stretched to fit an ambition, and if the criteria are not met the
 project publishes what it has *with the shortfall stated*, which is the only way a date and honesty
 survive in the same document.
@@ -533,9 +533,10 @@ and doing it early would consume the project.
 
 ---
 
-## First release — 29 November 2026
+## First release — 26 January 2027
 
-**Set by the project lead on 2026-08-19.** The first public release of Bhaskix, from a machine that
+**Set by the project lead on 2026-12-25.** ~~29 November 2026~~, set on 2026-08-19, passed with
+nothing tagged or published, although the rule was to ship on the day. **Set first on 2026-08-19.** The first public release of Bhaskix, from a machine that
 today boots on its own loader, runs services in isolated domains, speaks IPv4 and IPv6, installs
 packages onto a journalled filesystem, and loads a real Linux binary.
 

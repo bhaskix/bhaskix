@@ -4,7 +4,7 @@
 **What it makes:** the keys of [RFC 0091](rfc/0091-a-boot-its-owner-signed.md) step 6 — the
 project's signature on its loader and on each release's boot set.
 **Status:** prepared 2026-10-29 and rehearsed end to end with throwaway keys by
-`make test-release-keys`; **not yet run for real**. The 29 Nov preview ships unsigned, by the lead's
+`make test-release-keys`; **not yet run for real**. The 26 January preview ships unsigned, by the lead's
 decision; the first signed release is the one after it.
 
 Every command below is `tools/release-keys.sh`, which refuses to run with a network interface up,

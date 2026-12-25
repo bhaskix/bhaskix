@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Release checklist — `v0.1.0-preview`, 29 November 2026
+# Release checklist — `v0.1.0-preview`, 26 January 2027
 
-The first release is a **developer preview** ([roadmap.md](roadmap.md#first-release--29-november-2026)):
+The first release is a **developer preview** ([roadmap.md](roadmap.md#first-release--26-january-2027)):
 an ISO a stranger can boot in QEMU, our own UEFI loader, the source, the RFC record, and the
 [release note](release-notes.md). This checklist is how it gets out the door on its date.
 
@@ -14,7 +14,11 @@ an ISO a stranger can boot in QEMU, our own UEFI loader, the source, the RFC rec
 - **the lead presses publish.** Everything up to a *draft* release is prepared and checked; making it
   public is outward-facing and cannot be unsaid, so it is the lead's act, on the day.
 
-**The rule the roadmap set, repeated because it decides the day:** the release ships on 29 November
+**Re-dated 2026-12-25 by the project lead**, from 29 November 2026: that day passed with nothing
+tagged, and every date below keeps its old distance from the new one. The steps already ticked
+stay ticked; their counts are taken again at the freeze.
+
+**The rule the roadmap set, repeated because it decides the day:** the release ships on 26 January
 whether or not every criterion is met, and the note states what is not. A criterion that is
 unmet on the day is a line in the release note, not a reason to slip.
 
@@ -23,7 +27,7 @@ that does it, with the date.
 
 ---
 
-## Now — by 26 October
+## Now — by 12 January
 
 - [ ] **R6: two reviewers asked** — *lead*. **Not done as of 2026-11-01, past this section's
       date**; the release note says R6 is unmet. Two people who did not write the design documents, given
@@ -53,7 +57,8 @@ that does it, with the date.
       of the day. **Done**: a local repository since 2026-10-19; the landing page brought up to
       date that day and its test count re-measured 2026-10-20; the three guides rendered from
       `origin/main` at `a8c0df0` and served from 2026-10-20, after CI run 873 passed on it. The
-      release reads "planned for 29 November 2026" in all three places it is named.
+      release read "planned for 29 November 2026" in all three places it is named; 26 January 2027
+      since 2026-12-25.
 - [x] **A release workflow** — *engineering*, rehearsed 2026-10-20. `.github/workflows/release.yml`, run on a pushed tag
       `v*`:
   - build `make iso` and `boot/bhaskixboot/target/x86_64-unknown-uefi/release/bhaskixboot.efi`;
@@ -117,18 +122,20 @@ that does it, with the date.
   byte-identical, twice on one machine; a reproducible release across machines is not promised,
   and if it is ever wanted, this is where it starts.
 
-## Two weeks before — 15 November: the freeze
+## Two weeks before — 12 January: the freeze
 
 **Where this stands on 2026-11-01:** the recount is done early. The freeze itself is a date, and
-engineering's; the 22nd's candidate and the 28th's re-measurement wait for their days, and
+engineering's; the candidate (now 19 January) and the re-measurement (now 25 January) wait for their days, and
 nothing in them is blocked. The two items above that are the lead's are past their date.
 
 - [ ] **Freeze** — *engineering*. From here on only fixes, tests and documents land. Work that
-      changes a service's lifecycle either lands before the 15th with its suite green, or waits
+      changes a service's lifecycle either lands before the 12th with its suite green, or waits
       until after the release. ~~RFC 0092's listener close is the one in flight~~ — it landed
       2026-10-20 with its suite green, and was accepted 2026-10-29. **Begun early, 2026-11-05, on
       the lead's word**: RFC 0100 step 2 landed that day with its suite green, and from it only
-      fixes, tests and documents; RFC 0036 and RFC 0100 step 3 wait until after the release.
+      fixes, tests and documents; RFC 0036 and RFC 0100 step 3 wait until after the release. **Reopened
+      2026-12-25 for two fixes the lead asked for before the release**: hosted processes that end,
+      and pipes between them.
 - [x] **The defects table re-counted** against TRACKER §3, and any row closed since the refresh
       moved to the note's "closed" table. **Done early, 2026-11-01**, row by row: twenty-two rows
       not closed (twenty-four on the evening of 2026-10-19), twenty-three that day when one was
@@ -137,9 +144,9 @@ nothing in them is blocked. The two items above that are the lead's are past the
       **2026-11-03**: twenty-three, the gift row closed on the lead's word, and the note's open
       table twenty rows. **2026-11-05**: the ring-station row closed on its count, and the
       `xstate cost` row of 2026-11-03 counted -- twenty-three, and the note's open table nineteen. **2026-11-06**: a torn `pkg install` filed -- twenty-four, and the note's open table twenty; fixed the same day, leaving one row for after the release that a user does not meet -- twenty-four, and the note's open table nineteen. **2026-11-11**: a refused `clone` filed and fixed the same day -- unchanged. **2026-11-11, later**: what a hosted program was told about `/`, `.` and directory descriptors, filed and fixed the same day; and the socket probe's bytes found disagreeing with its source, filed open and not something a user meets -- twenty-five, and the note's open table nineteen.
-      **On the 15th, count again** if §3 has changed since.
+      **On the 12th, count again** if §3 has changed since.
 
-## One week before — 22 November: the candidate
+## One week before — 19 January: the candidate
 
 - [ ] **The version** — *engineering*. A commit sets `[workspace.package] version = "0.1.0"` in
       `Cargo.toml`, **and** `version = "0.1.0"` in `boot/bhaskixboot/Cargo.toml`, which is its own
@@ -158,7 +165,7 @@ nothing in them is blocked. The two items above that are the lead's are past the
 - [ ] **Every guide's commands re-run** against that download, and any transcript that changed
       replaced with the new one.
 
-## The day before — 28 November
+## The day before — 25 January
 
 - [ ] **Every dated figure in the release note re-measured** from that day's suite, with the date
       changed to it: the passing-check counts per lane, host tests, RFCs accepted of written, the
@@ -167,7 +174,7 @@ nothing in them is blocked. The two items above that are the lead's are past the
 - [ ] **R1–R7 restated in the note** as they stand that day — R6 especially, met or not.
 - [ ] **TRACKER's release row and the roadmap's criteria table** say the same thing as the note.
 
-## The day — 29 November
+## The day — 26 January
 
 1. [ ] **CI green and a quiet-host `make test` green** on the release commit — *engineering*.
 2. [ ] **Tag** — *engineering*: `git tag -s v0.1.0-preview` on the release commit, if a signing key
@@ -182,7 +189,7 @@ nothing in them is blocked. The two items above that are the lead's are past the
    - their sums match;
    - the ISO boots to the user-mode shell from the downloaded files by every command in the
      release note's *Running it* — BIOS, UEFI, and the native loader from an ESP;
-   - the note renders, and every figure in it is dated the 28th or 29th.
+   - the note renders, and every figure in it is dated the 25th or 26th.
 5. [ ] **Published** — *lead*. The draft is reviewed and published.
 6. [ ] **After** — *engineering*: TRACKER's release row and changelog record that it shipped, with
        the tag and the sums; the roadmap's criteria table gets its final column; README's status

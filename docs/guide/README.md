@@ -70,7 +70,7 @@ know whether it is for you, or *Get started* to boot it in ten minutes.
 - **Limits are stated where you would meet them**, not left for you to find.
 
 They describe the first developer preview, `v0.1.0-preview`, due
-29 November 2026, and until then the `main` branch. What the preview does and
+26 January 2027, and until then the `main` branch. What the preview does and
 does not do is in its [release note](../release-notes.md).
 
 A page that is wrong is a bug. [Report it](https://github.com/bhaskix/bhaskix/issues).

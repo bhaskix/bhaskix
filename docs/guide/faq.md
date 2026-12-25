@@ -41,8 +41,8 @@ gaps, listed in [What Bhaskix is](overview.md) and
 
 ## When is the first release?
 
-The first developer preview, `v0.1.0-preview`, is planned for **29 November
-2026**: an ISO, Bhaskix's own UEFI loader, and a [release note](../release-notes.md)
+The first developer preview, `v0.1.0-preview`, is planned for **26 January
+2027**: an ISO, Bhaskix's own UEFI loader, and a [release note](../release-notes.md)
 that states the gaps as plainly as the features. Until then, `main` is what
 these pages describe.
 

@@ -28,7 +28,7 @@ What can be counted honestly, with how to recount it:
 
 | | | how it is derived |
 |---|---|---|
-| **First release** | **29 November 2026** — set by the project lead 2026-08-19; a developer preview, scope in `docs/roadmap.md` | Seven criteria, **six** met as of 2026-08-23. The one that is not is the one that decides what the release may claim: ~~**R5** boots on real hardware~~ **MET 2026-08-23** (M1-17: the report was captured and read on the SR550, and its RT wake latency — 1.532 µs worst against a 50 µs target — is the first hardware measurement this project has) and **R6** two independent document reviewers (Phase 0's own unmet criterion). If either is still open on the day, the release ships saying so. **Decided 2026-10-19 by the project lead**: the tag is `v0.1.0-preview`; it is a GitHub Release whose binaries — `bhaskix.iso` and `bhaskixboot.efi`, with SHA-256 sums — CI builds from the tag; the ISO carries the Go server and not BusyBox; the lead publishes it. The steps and their dates: [docs/release-checklist.md](docs/release-checklist.md) |
+| **First release** | ~~29 November 2026~~ **26 January 2027** — set by the project lead 2026-12-25; the first date, set 2026-08-19, passed with nothing tagged; a developer preview, scope in `docs/roadmap.md` | Seven criteria, **six** met as of 2026-08-23. The one that is not is the one that decides what the release may claim: ~~**R5** boots on real hardware~~ **MET 2026-08-23** (M1-17: the report was captured and read on the SR550, and its RT wake latency — 1.532 µs worst against a 50 µs target — is the first hardware measurement this project has) and **R6** two independent document reviewers (Phase 0's own unmet criterion). If either is still open on the day, the release ships saying so. **Decided 2026-10-19 by the project lead**: the tag is `v0.1.0-preview`; it is a GitHub Release whose binaries — `bhaskix.iso` and `bhaskixboot.efi`, with SHA-256 sums — CI builds from the tag; the ISO carries the Go server and not BusyBox; the lead publishes it. The steps and their dates: [docs/release-checklist.md](docs/release-checklist.md) |
 | Phases | **2 of 6 complete**, third in progress | `docs/roadmap.md` headings; Phase 0 and 1 marked complete |
 | Phase 2 bullets | **9 of 10 done** | §4 below; the tenth row — libc, resolved into the Linux personality — **was missing from that table until 2026-08-19** while the roadmap carried the bullet, so this count read 9 of 9 and meant 9 of 10. The ninth — package management and image building — closed 2026-08-19 with RFC 0030 (accepted the same day), the eighth — networking — on 2026-08-18 with RFC 0029. The table has grown as bullets became rows: 7 until telemetry joined 2026-08-17, 8 until packages joined 2026-08-19, 9 until the missing libc row was added the same day |
 | Networking, within RFC 0018 | **7 of 7 steps — RFC 0018 ACCEPTED** | its implementation plan: crate, driver, ring, return path and ARP, ICMP, sockets, DHCP. A ring 3 program obtains an address holding a socket and a page, and the folded-domain measurement priced the boundary |
@@ -1129,6 +1129,18 @@ the distinction is in the table rather than in somebody's head.
 ## 7. Changelog
 
 Newest first. One entry per meaningful change of project state.
+
+### 2026-12-25 (the first release set for 26 January 2027; a one-year aim drafted)
+
+- **The lead set the first release for 26 January 2027.** The date before it, 29 November 2026,
+  passed with nothing tagged or published, although the roadmap's rule was to ship on the day with
+  the shortfall stated. The checklist keeps its distances: freeze 12 January, candidate 19 January,
+  re-measurement 25 January.
+- **[RFC 0102](docs/rfc/0102-one-year-one-appliance.md) drafted, for the lead to decide**: one small
+  secure server as the year's aim, eight milestones in order, AI and the editions paused until
+  somebody outside the project relies on it. The vision and the roadmap's phases are unchanged until
+  it is accepted.
+- **CI run 916 passed on `692b86d`** -- the first completed green run since run 914.
 
 ### 2026-12-25 (a hosted process gives back what it held; an id that cannot end another domain)
 

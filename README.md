@@ -245,7 +245,7 @@ run and every output is a transcript of that run — start at
   [Questions and answers](docs/guide/faq.md).
 
 **The first release** is a developer preview, `v0.1.0-preview`, planned for
-**29 November 2026**: an ISO, Bhaskix's own UEFI loader, and a
+**26 January 2027**: an ISO, Bhaskix's own UEFI loader, and a
 [release note](docs/release-notes.md) that states the gaps as plainly as the
 features. How it gets out the door is [docs/release-checklist.md](docs/release-checklist.md).
 
