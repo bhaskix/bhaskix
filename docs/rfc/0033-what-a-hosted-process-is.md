@@ -710,6 +710,11 @@ whether it is a new call.
 
 ### One pool for parking, and one waiter per pipe
 
+> **Changed 2026-12-25: any number of waiters per pipe.** Two forked readers are a second reader, so
+> the case below did arise. A waiter is kept per parking slot now, and a pipe wakes all of its own.
+> The same day the ends came to be counted across `fork` and `dup`, a writer to wait for room, and
+> `poll` to sleep on a pipe.
+
 A pipe reader takes a slot from the **same notification pool** a futex sleeper uses, marked with a
 domain no hosted domain can have so a `futex(WAKE)` can never find it. Parking a thread is parking a
 thread, and two pools would be two ways to get a wake-up wrong.

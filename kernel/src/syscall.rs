@@ -4373,7 +4373,7 @@ fn domain_supervise(frame: &SyscallFrame) -> Option<Outcome> {
             let options = crate::sched::SpawnOptions::new()
                 .pinned()
                 .in_domain(target.as_u32());
-            match crate::sched::spawn_on_with(
+            match crate::sched::spawn_near(
                 cpu,
                 "cloned",
                 crate::cloned_thread,
@@ -5023,7 +5023,7 @@ fn start_program(frame: &SyscallFrame) -> Outcome {
     let options = crate::sched::SpawnOptions::new()
         .pinned()
         .in_domain(target.as_u32());
-    match crate::sched::spawn_on_with(
+    match crate::sched::spawn_near(
         cpu,
         "started",
         crate::started_program,

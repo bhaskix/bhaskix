@@ -1128,6 +1128,55 @@ pub fn spawn_on(
     spawn_on_with(cpu, name, entry, argument, hhdm_base, SpawnOptions::new())
 }
 
+/// Spawns [`spawn_near`] placed past a full CPU, and spawns it refused.
+static PLACED_PAST_FULL: AtomicU64 = AtomicU64::new(0);
+static PLACED_NOWHERE: AtomicU64 = AtomicU64::new(0);
+
+/// `(placed on a later CPU than asked, refused)`, for the boot report.
+#[must_use]
+pub fn placements_moved_and_refused() -> (u64, u64) {
+    (
+        PLACED_PAST_FULL.load(Ordering::Relaxed),
+        PLACED_NOWHERE.load(Ordering::Relaxed),
+    )
+}
+
+/// As [`spawn_on_with`], on the first CPU from `first` onwards with room.
+///
+/// A CPU holds [`MAX_THREADS_PER_CPU`] threads, asleep or not, and a started
+/// program or a `clone` is given its CPU in rotation. Until 2026-12-25 the one
+/// CPU whose turn it was refused for the whole machine: a hosted `fork` was
+/// told `ENOMEM` with three other CPUs able to take it.
+///
+/// # Errors
+///
+/// As [`spawn_on_with`]; [`SpawnError::QueueFull`] means every CPU is full.
+pub fn spawn_near(
+    first: u32,
+    name: &'static str,
+    entry: extern "C" fn(u64) -> !,
+    argument: u64,
+    hhdm_base: u64,
+    options: SpawnOptions,
+) -> Result<u32, SpawnError> {
+    let online = percpu::online_count().max(1);
+    let mut answer = Err(SpawnError::NoSuchCpu(first));
+    for step in 0..online {
+        let cpu = (first % online + step) % online;
+        answer = spawn_on_with(cpu, name, entry, argument, hhdm_base, options);
+        if !matches!(answer, Err(SpawnError::QueueFull(_))) {
+            if step > 0 && answer.is_ok() {
+                PLACED_PAST_FULL.fetch_add(1, Ordering::Relaxed);
+            }
+            break;
+        }
+    }
+    if answer.is_err() {
+        PLACED_NOWHERE.fetch_add(1, Ordering::Relaxed);
+    }
+    answer
+}
+
 /// How a thread should be scheduled, beyond where it starts.
 #[derive(Clone, Copy, Debug)]
 pub struct SpawnOptions {

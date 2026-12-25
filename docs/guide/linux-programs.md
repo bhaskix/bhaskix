@@ -221,11 +221,19 @@ a machine with 256 MB the ninety-fifth was refused, `sh: can't fork: Cannot
 allocate memory`; with 1 GB, 200 in a row ran. Restarting the machine gives the
 memory back.
 
-**Pipes between commands do not work at this prompt yet.** `echo a | while read
-l; do echo got-$l; done` prints `sh: write error: Bad file descriptor` or
-nothing (measured 2026-12-25): `bin/linuxd` does not count the copies of a
-pipe's ends that `fork` and `dup` make, so the pipe is closed when the shell
-closes its own.
+**Pipes between commands work, since 2026-12-25**, and so does `$(...)`:
+
+```
+/ # uname | while read l; do echo got-$l; done
+got-Linux
+```
+
+Before that the reader was told the pipe had ended before anything was written.
+A pipe holds 512 bytes, where Linux's holds 64 KiB; a program that writes more
+waits for the reader, as on Linux. At most eight pipes can be open at once. At
+this prompt there is no `cat` or `sed` to pipe into: it runs with no disk, and
+only the shell's own commands and a few of BusyBox's, `uname` among them, need
+no file.
 
 Until 2026-10-20 `sh` did not even get that far: the kernel put it down two
 seconds after starting it, at its second prompt, which a person reading the

@@ -17008,6 +17008,11 @@ fn killed_domain_gives_its_socket_back(hhdm_base: u64, cpus: u32) -> bool {
         "    domains reaped  {given_back} given back by whoever made them; {waiting} ended and still \
          waiting to be"
     );
+    let (moved, nowhere) = sched::placements_moved_and_refused();
+    println!(
+        "    thread room     {moved} thread(s) placed past a full cpu; {nowhere} refused with no \
+         cpu to take them"
+    );
     // Which step refused a fork's child, if one was: they all answer `ENOMEM`.
     let [refused, last] = adapter_fork_refusals();
     if refused > 0 {
@@ -28123,7 +28128,11 @@ fn audit_stall_self_test() {
         })
     };
     let Ok(probe) = domain::create("audit-stall", domain::ResourceEnvelope::new()) else {
-        println!("\x1b[91m    audit stall    FAILED: the probe would not be created\x1b[0m");
+        println!(
+            "\x1b[91m    audit stall    FAILED: the probe would not be created; {} refused for \
+             want of room before this test filled the log\x1b[0m",
+            audit::state().refused
+        );
         return;
     };
     if !mint(probe, 0) || invoke(probe, 0, syscall::method::DERIVE, 2) != syscall::Status::Ok {
@@ -33275,7 +33284,13 @@ fn user_shell(handoff: &Handoff) -> Result<(), &'static str> {
     // It would have reported a green skip for ever. The comment fifteen lines
     // above says exactly this about the probes it was written for, which is
     // how the mistake was caught before a boot rather than after one.
-    if !hosted_exec_self_test(hhdm, bhaskix_arch::percpu::online_count()) {
+    //
+    // **Not on a boot whose audit log nothing drains.** Its programs make more
+    // processes than the log has room to record, and `audit_stall_self_test`
+    // has to be the one that fills it.
+    if AUDITD_FLAGS.load(core::sync::atomic::Ordering::Acquire) & AUDITD_STALL != 0 {
+        println!("    hosted exec    skipped: this boot's audit log is stalled on purpose");
+    } else if !hosted_exec_self_test(hhdm, bhaskix_arch::percpu::online_count()) {
         println!("\x1b[91m    hosted exec    FAILED\x1b[0m");
     }
     // RFC 0005's rule 2, restated for the adapter: after every file probe,
@@ -40077,6 +40092,81 @@ fn wait_millis(millis: u64) {
     }
 }
 
+/// Set to let [`full_cpu_self_test`]'s threads go.
+static FULL_CPU_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A thread that only takes up room.
+extern "C" fn takes_a_slot(_: u64) -> ! {
+    while !FULL_CPU_DONE.load(core::sync::atomic::Ordering::Acquire) {
+        sched::yield_now();
+        core::hint::spin_loop();
+    }
+    sched::exit()
+}
+
+/// One CPU full does not refuse a thread the others have room for.
+///
+/// The control is in it: the same CPU asked alone must refuse, or nothing was
+/// full and the second answer says nothing.
+fn full_cpu_self_test(hhdm_base: u64, cpus: u32) -> bool {
+    use core::sync::atomic::Ordering;
+
+    if cpus < 2 {
+        println!("\x1b[93m    full cpu       skipped, only one cpu online\x1b[0m");
+        return true;
+    }
+    let full = cpus - 1;
+    FULL_CPU_DONE.store(false, Ordering::Release);
+    let pinned = sched::SpawnOptions::new().pinned();
+    let mut spawned = [0u32; sched::MAX_THREADS_PER_CPU + 1];
+    let mut count = 0;
+    let mut refused = false;
+    while count < sched::MAX_THREADS_PER_CPU {
+        match sched::spawn_on_with(full, "slot", takes_a_slot, 0, hhdm_base, pinned) {
+            Ok(id) => {
+                spawned[count] = id;
+                count += 1;
+            }
+            Err(error) => {
+                refused = matches!(error, sched::SpawnError::QueueFull(_));
+                break;
+            }
+        }
+    }
+    let more = count;
+    let placed = sched::spawn_near(full, "slot", takes_a_slot, 0, hhdm_base, pinned);
+    let on = match placed {
+        Ok(id) => {
+            spawned[count] = id;
+            count += 1;
+            sched::cpu_of(id)
+        }
+        Err(_) => None,
+    };
+    FULL_CPU_DONE.store(true, Ordering::Release);
+    for _ in 0..200 {
+        if sched::threads_present_exact(&spawned[..count]) == 0 {
+            break;
+        }
+        wait_millis(5);
+    }
+    let left = sched::threads_present_exact(&spawned[..count]);
+    let ok = refused && on.is_some_and(|cpu| cpu != full) && left == 0;
+    if ok {
+        println!(
+            "    full cpu       cpu {full} refused a thread once {more} more filled it, and the \
+             same thread asked for near it was placed on cpu {}",
+            on.unwrap_or(u32::MAX)
+        );
+    } else {
+        println!(
+            "\x1b[91m    full cpu       FAILED: cpu {full} refused {refused} after {more} more; \
+             asked for near it, {placed:?} on {on:?}; {left} still running\x1b[0m"
+        );
+    }
+    ok
+}
+
 /// Checks that work moves from a loaded CPU to idle ones.
 ///
 /// Every worker is created on CPU 0 on purpose. Nothing balances at creation
@@ -40343,6 +40433,7 @@ fn scheduling_self_test(hhdm_base: u64) -> bool {
     }
 
     ok &= migration_self_test(hhdm_base, cpus);
+    ok &= full_cpu_self_test(hhdm_base, cpus);
 
     // The migration workers are retired **by the test that spawned them**, and
     // it waits for them rather than sleeping over them -- see the note there.

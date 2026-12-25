@@ -368,6 +368,19 @@ else
 fi
 reply_if_asked || true
 
+# **A pipeline** (2026-12-25), which carried nothing until `bin/linuxd` counted
+# the copies of a pipe's ends that `fork` and `dup2` make. The writer is slower
+# than the reader, so the reader has to wait: BusyBox's `read` does that in
+# `poll`. The answer is spelled so that the typed line does not contain it.
+printf 'uname | while read l; do echo piped-$l; done\r' >&3
+if await "piped-Linux"; then
+    pass "BusyBox's sh piped one command into another"
+else
+    fail "a typed pipeline delivered nothing: $(grep -aE 'write error|Broken pipe' "$LOG" | tail -1)"
+    status=1
+fi
+reply_if_asked || true
+
 # And give it back. `exit` ends the shell, its domain ends, and the grant is
 # released with it -- which the next assertion is what checks.
 printf 'exit\r' >&3

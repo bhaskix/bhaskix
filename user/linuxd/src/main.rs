@@ -2206,13 +2206,15 @@ fn answer(request: &PersonalityCall) -> (u64, Answer) {
             // was granted input. So a hosted program reads keystrokes only if
             // somebody decided it should, and a compromise of this program does
             // not change that.
-            if request.first() == 0 {
-                return read_console(request);
-            }
+            //
             // **Routed by what the descriptor *is*.** A pipe may have to park
             // the caller, which is a reply shape rather than a value, so the
-            // choice has to be made here rather than inside an answer.
+            // choice has to be made here rather than inside an answer. And 0 is
+            // the console only while it still is: this asked the *number* until
+            // 2026-12-25, so a program whose standard input a shell had made a
+            // pipe or a file was given the keyboard.
             return match descriptor_kind(request, request.first()) {
+                Some((Kind::Console, _)) if request.first() == 0 => read_console(request),
                 Some((Kind::Pipe, handle)) => {
                     read_from_pipe(request, handle as usize, request.second(), request.third())
                 }
@@ -2265,6 +2267,9 @@ fn answer(request: &PersonalityCall) -> (u64, Answer) {
                 answer_readlink(request, request.second(), request.third(), request.fourth()),
             );
         }
+        // A full pipe parks its writer, which only this dispatcher can answer;
+        // with room, the call goes on to the one below.
+        WRITE | WRITEV if let Some(parked) = wait_for_pipe_room(request) => return parked,
         CLOSE => return (REPLY_VALUE, answer_close(request)),
         DUP | DUP2 | DUP3 => return (REPLY_VALUE, answer_dup(request)),
         SCHED_YIELD => return (REPLY_YIELD, Answer::ok(0)),
@@ -3192,6 +3197,35 @@ fn timeval_at(request: &PersonalityCall, at: u64) -> Result<Wait, i64> {
     )
 }
 
+/// The one notification a `poll` or `select` that found nothing ready sleeps
+/// on, or `None` if nothing in its set can be waited for.
+///
+/// **One, because a thread here parks on one**, and the order is a choice. The
+/// console wins: it is the one a person is waiting at. Then a socket, on the
+/// bell `bin/ipd` rings (RFC 0058 Part B). Then a pipe -- any pipe, since a set
+/// may name several and what wakes it looks at all of them again. What happens
+/// to a member that lost is noticed when something wakes the winner, or when
+/// the deadline expires, which RFC 0058 states rather than hides.
+///
+/// Pipes since 2026-12-25. An unbounded `poll` of an empty one answered "0
+/// ready" at once until then, which no `poll` may, and BusyBox's `read` takes
+/// that for the end: it polls before every byte.
+fn poll_bell(request: &PersonalityCall, console: bool, socket: bool, pipe: bool) -> Option<u64> {
+    if console {
+        return Some(INPUT_WAKE);
+    }
+    if socket {
+        return Some(DATAGRAM_BELL);
+    }
+    if !pipe {
+        return None;
+    }
+    match park_on_pipe(request, ANY_PIPE, true) {
+        Some((REPLY_BLOCK_ON_RETRY, parked)) => Some(parked.value),
+        _ => None,
+    }
+}
+
 fn poll_with(request: &PersonalityCall, at: u64, count: u64, timeout: Wait) -> (u64, Answer) {
     use bhaskix_personality::poll::{self, Condition};
 
@@ -3215,6 +3249,10 @@ fn poll_with(request: &PersonalityCall, at: u64, count: u64, timeout: Wait) -> (
     let mut ready = 0u64;
     let mut waits_on_console = false;
     let mut waits_on_socket = false;
+    let mut waits_on_pipe = false;
+    // The slot of an earlier park of this same call, if a pipe was what it
+    // waited for: given back here, and claimed again below if it still must.
+    let _ = park_on_pipe(request, 0, false);
 
     for index in 0..count as usize {
         let entry = &entries[index * POLLFD_BYTES..(index + 1) * POLLFD_BYTES];
@@ -3229,6 +3267,7 @@ fn poll_with(request: &PersonalityCall, at: u64, count: u64, timeout: Wait) -> (
                 waits_on_socket = true;
             }
         }
+        waits_on_pipe |= matches!(condition, Condition::Pipe { .. });
         let revents = poll::revents(events, condition);
         entries[index * POLLFD_BYTES + 6] = revents as u8;
         entries[index * POLLFD_BYTES + 7] = (revents >> 8) as u8;
@@ -3254,19 +3293,11 @@ fn poll_with(request: &PersonalityCall, at: u64, count: u64, timeout: Wait) -> (
         // keystroke and the timer arrive by the same door. Before this, a
         // positive timeout parked on a timer alone and a key pressed a
         // millisecond in was not noticed until the interval ended.
+        let bell = poll_bell(request, waits_on_console, waits_on_socket, waits_on_pipe);
         if let Wait::For(nanos) = timeout
-            && (waits_on_console || waits_on_socket)
+            && let Some(bell) = bell
             && let Some(deadline) = deadline_for(request.domain, request.thread, nanos)
         {
-            // The console wins a set naming both: only one notification can be
-            // parked on, and the interactive one is the one a person is waiting
-            // at. A datagram for such a set is noticed when the deadline
-            // expires, which RFC 0058 states rather than hides.
-            let bell = if waits_on_console {
-                INPUT_WAKE
-            } else {
-                DATAGRAM_BELL
-            };
             park_deadline(deadline);
             return (REPLY_BLOCK_ON_UNTIL, Answer::ok(bell));
         }
@@ -3280,20 +3311,12 @@ fn poll_with(request: &PersonalityCall, at: u64, count: u64, timeout: Wait) -> (
         // second is not a special case to be clever about -- a program that
         // asked to wait for days wants to be woken by what it is waiting for,
         // not at an arbitrary earlier moment this program picked.
-        if waits_on_console {
-            // The console is the thing being waited for. Park and be asked
-            // again -- the same reply a blocking `read` gives, for the same
-            // reason: this program has one thread and must not be the one that
-            // sleeps.
-            return (REPLY_BLOCK_ON_RETRY, Answer::ok(INPUT_WAKE));
-        }
-        // **A datagram is a thing to wait for too** -- RFC 0058 Part B, which
-        // granted this program the bell `bin/ipd` rings and then, until now,
-        // never waited on it. The constant sat unused and the compiler said so
-        // in as many words; it shipped because the adapter was the one crate
-        // `make clippy` did not cover.
-        if waits_on_socket {
-            return (REPLY_BLOCK_ON_RETRY, Answer::ok(DATAGRAM_BELL));
+        //
+        // Park and be asked again -- the same reply a blocking `read` gives,
+        // for the same reason: this program has one thread and must not be the
+        // one that sleeps.
+        if let Some(bell) = bell {
+            return (REPLY_BLOCK_ON_RETRY, Answer::ok(bell));
         }
         // Nothing here can be waited for. Answering now is a spin rather than a
         // park on a wake that would never come, and RFC 0055 says so.
@@ -3443,6 +3466,10 @@ fn select_with(request: &PersonalityCall, timeout: Wait) -> (u64, Answer) {
     let mut ready = 0u64;
     let mut waits_on_console = false;
     let mut waits_on_socket = false;
+    let mut waits_on_pipe = false;
+    // The slot of an earlier park of this same call, if a pipe was what it
+    // waited for: given back here, and claimed again below if it still must.
+    let _ = park_on_pipe(request, 0, false);
     for fd in 0..highest {
         let watched = Watched {
             read: watching(0, fd),
@@ -3460,6 +3487,7 @@ fn select_with(request: &PersonalityCall, timeout: Wait) -> (u64, Answer) {
             // thing twice.
             return (REPLY_VALUE, Answer::error(-9)); // EBADF
         }
+        waits_on_pipe |= matches!(condition, bhaskix_personality::poll::Condition::Pipe { .. });
         if watched.read {
             if matches!(
                 condition,
@@ -3488,19 +3516,11 @@ fn select_with(request: &PersonalityCall, timeout: Wait) -> (u64, Answer) {
     {
         // Both wake sources when the console is what is being waited for, as
         // `poll` does and for the same reason -- RFC 0057.
+        let bell = poll_bell(request, waits_on_console, waits_on_socket, waits_on_pipe);
         if let Wait::For(nanos) = timeout
-            && (waits_on_console || waits_on_socket)
+            && let Some(bell) = bell
             && let Some(deadline) = deadline_for(request.domain, request.thread, nanos)
         {
-            // The console wins a set naming both: only one notification can be
-            // parked on, and the interactive one is the one a person is waiting
-            // at. A datagram for such a set is noticed when the deadline
-            // expires, which RFC 0058 states rather than hides.
-            let bell = if waits_on_console {
-                INPUT_WAKE
-            } else {
-                DATAGRAM_BELL
-            };
             park_deadline(deadline);
             return (REPLY_BLOCK_ON_UNTIL, Answer::ok(bell));
         }
@@ -3509,11 +3529,8 @@ fn select_with(request: &PersonalityCall, timeout: Wait) -> (u64, Answer) {
         {
             return (REPLY_BLOCK_ON_RETRY, Answer::ok(slot));
         }
-        if waits_on_console {
-            return (REPLY_BLOCK_ON_RETRY, Answer::ok(INPUT_WAKE));
-        }
-        if waits_on_socket {
-            return (REPLY_BLOCK_ON_RETRY, Answer::ok(DATAGRAM_BELL));
+        if let Some(bell) = bell {
+            return (REPLY_BLOCK_ON_RETRY, Answer::ok(bell));
         }
     }
     forget_deadline(request.domain, request.thread);
@@ -4161,13 +4178,17 @@ const PIPES: usize = 8;
 /// the kernel would be holding state for a dialect it does not interpret.
 static mut PIPES_HELD: [Option<Pipe>; PIPES] = [None; PIPES];
 
-/// Which futex wake slot a reader is parked on, per pipe, plus one.
+/// Which pipe the thread parked on each futex wake slot waits for, plus one.
 ///
 /// **The same notification pool the futex uses**, because parking a thread is
 /// parking a thread: a reader waiting for bytes and a thread waiting on a word
 /// want the same mechanism, and having two would mean two ways to get the
-/// wake-up wrong. Zero means nobody is waiting.
-static mut PIPE_WAITERS: [u32; PIPES] = [0; PIPES];
+/// wake-up wrong. Zero means that slot is not a pipe's.
+///
+/// **By slot and not by pipe, since 2026-12-25**: a `fork` gives one pipe two
+/// readers, and one place a pipe forgot the first of them when the second
+/// slept.
+static mut PIPE_WAITERS: [u32; WAKES] = [0; WAKES];
 
 /// The directory a hosted process's `/` **is** — RFC 0033 step 6.
 ///
@@ -4988,7 +5009,7 @@ fn pipes_held() -> &'static mut [Option<Pipe>; PIPES] {
 }
 
 /// Which thread is parked on which pipe.
-fn pipe_waiters() -> &'static mut [u32; PIPES] {
+fn pipe_waiters() -> &'static mut [u32; WAKES] {
     // SAFETY: single-threaded, as the note above.
     unsafe { &mut *core::ptr::addr_of_mut!(PIPE_WAITERS) }
 }
@@ -5101,25 +5122,8 @@ fn read_from_pipe(
     // **The slot this reader already holds, from a park it has now come back
     // from.** Reused if it parks again, given back if it does not -- never
     // released by the writer that woke it. See [`HELD`].
-    let held = take_slot(ParkKind::Pipe, request.domain, request.thread);
-    if pipe.would_block() {
-        // SAFETY: as above.
-        let waiters = pipe_waiters();
-        let slot = match held {
-            Some(slot) => slot,
-            None => {
-                let Some(slot) = claim_wake() else {
-                    return (REPLY_VALUE, Answer::error(-11)); // EAGAIN
-                };
-                slot
-            }
-        };
-        waiters[index] = slot as u32 + 1;
-        hold_slot(ParkKind::Pipe, request.domain, request.thread, slot);
-        return (REPLY_BLOCK_ON_RETRY, Answer::ok(WAKE_SLOT + slot as u64));
-    }
-    if let Some(slot) = held {
-        release_wake(slot);
+    if let Some(parked) = park_on_pipe(request, index, pipe.would_block()) {
+        return parked;
     }
     let mut bytes = [0u8; SCRATCH_BYTES as usize];
     let take = (count as usize).min(bytes.len());
@@ -5129,18 +5133,118 @@ fn read_from_pipe(
         // is the one every `cat | wc` in history stops on.
         return (REPLY_VALUE, Answer::ok(0));
     }
+    // There is room now, and a writer may be asleep for want of it.
+    wake_pipe(index);
     if !copy_out(request.domain, buffer, &bytes[..moved]) {
         return (REPLY_VALUE, Answer::error(-14)); // EFAULT
     }
     (REPLY_VALUE, Answer::ok(moved as u64))
 }
 
-/// Wakes whoever is parked on this pipe, if anybody is.
+/// The pipe a `poll` waits for: whichever is written, read or closed next.
+const ANY_PIPE: usize = PIPES;
+
+/// Parks the caller on pipe `index` if it `must_wait`, answering the reply that
+/// does it; otherwise gives back the slot it held from an earlier park.
+fn park_on_pipe(request: &PersonalityCall, index: usize, must_wait: bool) -> Option<(u64, Answer)> {
+    let held = take_slot(ParkKind::Pipe, request.domain, request.thread);
+    if !must_wait {
+        if let Some(slot) = held {
+            pipe_waiters()[slot] = 0;
+            release_wake(slot);
+        }
+        return None;
+    }
+    let Some(slot) = held.or_else(claim_wake) else {
+        return Some((REPLY_VALUE, Answer::error(-11))); // EAGAIN
+    };
+    pipe_waiters()[slot] = index as u32 + 1;
+    hold_slot(ParkKind::Pipe, request.domain, request.thread, slot);
+    Some((REPLY_BLOCK_ON_RETRY, Answer::ok(WAKE_SLOT + slot as u64)))
+}
+
+/// Parks a `write` or `writev` to a full pipe until there is room, or answers
+/// `None` for the call to go on.
 ///
-/// One waiter per pipe, which is what a pipe with one reader has. A second
-/// reader parking would overwrite the first's slot and strand it — stated
-/// rather than guarded, because nothing here creates a second reader yet and a
-/// guard for a case that cannot arise is a guard nobody can test.
+/// **Before the call is carried out and not inside it**, because a park replays
+/// the whole call: with no room nothing of it has been done, so nothing is done
+/// twice. A call that finds *some* room takes what fits and says how much.
+fn wait_for_pipe_room(request: &PersonalityCall) -> Option<(u64, Answer)> {
+    if request.third() == 0 {
+        return None;
+    }
+    let descriptor = i32::try_from(request.first()).ok()?;
+    let entry = process_for(request.domain)?.descriptors.get(descriptor)?;
+    if entry.kind != Kind::Pipe || !entry.writable {
+        return None;
+    }
+    let index = entry.handle as usize;
+    let pipe = pipes_held().get(index)?.as_ref()?;
+    let (full, unread) = (pipe.must_wait_for_room(), pipe.readers == 0);
+    if let Some(parked) = park_on_pipe(request, index, full) {
+        return Some(parked);
+    }
+    if unread { broken_pipe(request) } else { None }
+}
+
+/// **`SIGPIPE`, for a write to a pipe nobody can read**: it ends a process that
+/// did not say otherwise, which is what stops the left of `yes | head -1`. One
+/// that ignores or catches it gets `EPIPE` from the write as well, and `None`
+/// here lets the write go on to say so.
+fn broken_pipe(request: &PersonalityCall) -> Option<(u64, Answer)> {
+    const SIGPIPE: u64 = 13;
+    if dispositions_of(request.domain).disposition(SIGPIPE)
+        == bhaskix_personality::signal::Disposition::Ignore
+    {
+        return None;
+    }
+    if dispositions_of(request.domain).raise(SIGPIPE) {
+        SIGNALS_RAISED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        publish_signals();
+        return None;
+    }
+    note_exit(
+        request.domain,
+        Exit::Signalled {
+            signal: SIGPIPE as u8,
+            core: false,
+        },
+    );
+    Some((REPLY_END_DOMAIN, Answer::ok(0)))
+}
+
+/// Counts another descriptor naming what `entry` names, where that is a count:
+/// a pipe's end. Every `dup` and every `fork` makes one.
+fn count_descriptor(entry: &bhaskix_personality::file::Entry) {
+    if entry.kind == Kind::Pipe
+        && let Some(Some(pipe)) = pipes_held().get_mut(entry.handle as usize)
+    {
+        pipe.open_end(entry.readable);
+    }
+}
+
+/// Closes every pipe end a process that is over still holds -- as Linux closes
+/// every descriptor -- so whoever is at the other end is told.
+///
+/// Each row is taken out as it is closed, so the second of this function's two
+/// callers finds none.
+fn close_pipes_of(domain: u32) {
+    for number in 0..bhaskix_personality::file::MAX_DESCRIPTORS as i32 {
+        let Some(process) = live_process(domain) else {
+            return;
+        };
+        let pipe = process
+            .descriptors
+            .get(number)
+            .is_some_and(|entry| entry.kind == Kind::Pipe);
+        if pipe && let Ok(entry) = process.descriptors.close(number) {
+            give_back_descriptor(entry, false, domain);
+        }
+    }
+}
+
+/// Wakes everybody parked on this pipe: they ask again, and whoever still has
+/// nothing to do sleeps again.
 ///
 /// **It signals and does not release**, since 2026-09-29. It used to give the
 /// slot back the moment it signalled, before the woken reader had taken the
@@ -5152,22 +5256,18 @@ fn read_from_pipe(
 /// for the reader, which then waited on a slot nobody would signal again (CI
 /// run 776, the parent stuck at step 22). The reader owns its slot until it
 /// comes back -- see [`HELD`].
-fn wake_pipe_reader(index: usize) {
-    // SAFETY: single-threaded by construction, as elsewhere here.
-    let waiters = pipe_waiters();
-    let Some(slot) = waiters.get_mut(index) else {
-        return;
-    };
-    let Some(wake) = slot.checked_sub(1) else {
-        return;
-    };
-    *slot = 0;
-    let _ = call(
-        syscall::INVOKE,
-        WAKE_SLOT + u64::from(wake),
-        method::SIGNAL,
-        [0; 4],
-    );
+fn wake_pipe(index: usize) {
+    for (wake, waits_for) in pipe_waiters().iter_mut().enumerate() {
+        if *waits_for == index as u32 + 1 || *waits_for == ANY_PIPE as u32 + 1 {
+            *waits_for = 0;
+            let _ = call(
+                syscall::INVOKE,
+                WAKE_SLOT + wake as u64,
+                method::SIGNAL,
+                [0; 4],
+            );
+        }
+    }
 }
 
 /// Which kind of park a held wake slot belongs to.
@@ -5253,12 +5353,7 @@ fn abandon_held(domain: u32, thread: Option<u32>) {
             continue;
         };
         // SAFETY: single-threaded by construction, as elsewhere here.
-        let pipes = pipe_waiters();
-        for waiter in pipes.iter_mut() {
-            if *waiter == slot as u32 + 1 {
-                *waiter = 0;
-            }
-        }
+        pipe_waiters()[slot] = 0;
         eventfd::forget_waiter_slot(slot);
         // SAFETY: as above.
         let parents = waiters();
@@ -5291,7 +5386,7 @@ fn write_to_pipe(request: &PersonalityCall, index: usize, buffer: u64, count: u6
     // `notify::signal` keeps for the same reason: a reader woken before the
     // ring was written would find it empty and park again, holding the wake it
     // was given.
-    wake_pipe_reader(index);
+    wake_pipe(index);
     Answer::ok(written as u64)
 }
 
@@ -6950,7 +7045,10 @@ fn answer_fcntl(request: &PersonalityCall) -> Answer {
                 },
                 floor,
             ) {
-                Ok(made) => Answer::ok(made as u64),
+                Ok(made) => {
+                    count_descriptor(&entry);
+                    Answer::ok(made as u64)
+                }
                 Err(errno) => Answer::error(errno),
             }
         }
@@ -7462,16 +7560,13 @@ fn give_back_descriptor(entry: bhaskix_personality::file::Entry, last: bool, dom
         if let Some(slot) = pipes.get_mut(entry.handle as usize)
             && let Some(pipe) = slot.as_mut()
         {
-            if entry.readable {
-                pipe.close_read_end();
-            } else {
-                pipe.close_write_end();
-            }
+            pipe.close_end(entry.readable);
             // A reader waiting on a pipe whose last writer has just gone must
             // be woken to be told so, or it waits for bytes nobody will ever
-            // write.
-            if pipe.at_end() {
-                wake_pipe_reader(entry.handle as usize);
+            // write; and a writer whose last reader has, for room nobody will
+            // ever make.
+            if pipe.readers == 0 || pipe.writers == 0 {
+                wake_pipe(entry.handle as usize);
             }
             if pipe.abandoned() {
                 *slot = None;
@@ -7591,7 +7686,10 @@ fn answer_dup(request: &PersonalityCall) -> Answer {
             },
             0,
         ) {
-            Ok(descriptor) => Answer::ok(descriptor as u64),
+            Ok(descriptor) => {
+                count_descriptor(&entry);
+                Answer::ok(descriptor as u64)
+            }
             Err(errno) => Answer::error(errno),
         };
     }
@@ -7610,6 +7708,15 @@ fn answer_dup(request: &PersonalityCall) -> Answer {
     }
     match process.descriptors.dup3(from, to, close_on_exec) {
         Ok((descriptor, displaced)) => {
+            // The new row before the old one: they may be ends of one pipe.
+            if let Some(entry) = process.descriptors.get(descriptor) {
+                count_descriptor(entry);
+            }
+            if let Some(entry) = displaced
+                && entry.kind == Kind::Pipe
+            {
+                give_back_descriptor(entry, false, request.domain);
+            }
             // Whatever `to` named is closed silently, which is `dup2`'s
             // contract -- and its capability goes with it unless another
             // descriptor still names the same file.
@@ -7803,6 +7910,7 @@ fn note_exit(domain: u32, exit: Exit) {
     // service's scarce table. Recorded as a difference rather than made
     // uniform, because the two pools are not the same size or the same kind.
     release_sockets_of(domain);
+    close_pipes_of(domain);
 
     // SAFETY: single-threaded by construction, as elsewhere here.
     let processes = processes();
@@ -8222,6 +8330,14 @@ fn answer_fork(
             child.domain_slot = kept;
             // And what its parent is to be sent when it ends -- RFC 0099.
             child.exit_signal = exit_signal;
+            // **Its descriptors are copies, and a pipe counts them.** Not
+            // counted until 2026-12-25, so the parent's `close` closed the
+            // child's end too, and a shell's pipeline carried nothing.
+            for number in 0..bhaskix_personality::file::MAX_DESCRIPTORS as i32 {
+                if let Some(entry) = child.descriptors.get(number) {
+                    count_descriptor(entry);
+                }
+            }
         }
         pid
     };
@@ -9109,6 +9225,7 @@ fn forget(domain: u32) {
     // a socket held by a domain killed and not replaced stays held.
     // That bound is stated in RFC 0058 rather than rounded to "fixed".
     release_sockets_of(domain);
+    close_pipes_of(domain);
     // And any timed wait it was parked in -- see `abandon_timed_wait`.
     abandon_timed_wait(domain, None);
     abandon_held(domain, None);

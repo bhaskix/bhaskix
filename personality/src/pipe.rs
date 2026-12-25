@@ -17,8 +17,8 @@
 //!   pipeline would exit at the first moment its producer was slow.
 //! - A read of an **empty** pipe whose write end is **closed** returns zero,
 //!   which is end of file, which is how every `cat | wc` in history stops.
-//! - A write to a pipe whose read end is closed is `EPIPE` (and a `SIGPIPE`
-//!   this personality does not yet raise). Not a silent success: a program
+//! - A write to a pipe whose read end is closed is `EPIPE` (and a `SIGPIPE`,
+//!   which `bin/linuxd` raises since 2026-12-25). Not a silent success: a program
 //!   that believes bytes were delivered to a reader that has gone is worse off
 //!   than one told plainly.
 //!
@@ -142,6 +142,34 @@ impl Pipe {
         self.held == 0 && self.writers > 0
     }
 
+    /// Whether a writer must wait: no room, and somebody may still read.
+    ///
+    /// Linux's `write` to a full pipe sleeps; it never answers zero, and a
+    /// program that was told zero may ask again for ever or give up on bytes
+    /// it still holds. With no reader left it is `EPIPE`, from [`Self::write`].
+    #[must_use]
+    pub const fn must_wait_for_room(&self) -> bool {
+        self.room() == 0 && self.readers > 0
+    }
+
+    /// Records another descriptor naming one end: the read end if `readable`.
+    pub const fn open_end(&mut self, readable: bool) {
+        if readable {
+            self.open_read_end();
+        } else {
+            self.open_write_end();
+        }
+    }
+
+    /// Records that a descriptor naming one end has closed.
+    pub const fn close_end(&mut self, readable: bool) {
+        if readable {
+            self.close_read_end();
+        } else {
+            self.close_write_end();
+        }
+    }
+
     /// Records that a descriptor naming the read end has closed.
     pub const fn close_read_end(&mut self) {
         self.readers = self.readers.saturating_sub(1);
@@ -172,6 +200,30 @@ impl Pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a shell does to a pipe: `fork` copies both ends, and it closes its
+    /// own. Until 2026-12-25 the adapter counted the closes and not the copies.
+    #[test]
+    fn a_pipe_outlives_the_shell_that_made_it() {
+        let mut pipe = Pipe::new();
+        pipe.open_end(false); // the child's copy
+        pipe.close_end(false); // the shell's own
+        assert!(pipe.would_block(), "a writer is still there");
+        assert!(!pipe.at_end());
+        pipe.close_end(false);
+        assert!(pipe.at_end());
+    }
+
+    #[test]
+    fn a_writer_waits_for_room_only_while_somebody_can_make_some() {
+        let mut pipe = Pipe::new();
+        assert!(!pipe.must_wait_for_room());
+        assert_eq!(pipe.write(&[7; CAPACITY]), Ok(CAPACITY));
+        assert!(pipe.must_wait_for_room());
+        pipe.close_end(true);
+        assert!(!pipe.must_wait_for_room(), "nobody is left to wait for");
+        assert_eq!(pipe.write(&[7]), Err(errno::EPIPE));
+    }
 
     #[test]
     fn what_goes_in_comes_out_in_order() {

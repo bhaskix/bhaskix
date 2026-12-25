@@ -1701,6 +1701,15 @@ else
     status=1
 fi
 
+# One full CPU does not refuse a thread the others have room for. A hosted
+# `fork` was told ENOMEM for it (CI run 917, 2026-12-25).
+if grep -qaE "full cpu +cpu [0-9]+ refused a thread once [0-9]+ more filled it, and the same thread asked for near it was placed on cpu [0-9]+" "$LOG"; then
+    pass "a full cpu refuses a thread, and the thread is placed on another"
+else
+    fail "a thread was refused for one full cpu: $(grep -aoE 'full cpu .{0,160}' "$LOG" | head -1)"
+    status=1
+fi
+
 # Spawn-to-first-dispatch, bounded. Unlike the 50 us wakeup target above, this
 # one IS asserted: with spawn requesting a reschedule it measures in the low
 # thousands of microseconds, and without one it measured 446-500
@@ -4616,6 +4625,14 @@ else
         pass "64 hosted processes one after another: an ended one gives its domain back"
     else
         fail "ended hosted processes keep their domains: $(grep -aoE 'hosted many .{0,80}' "$LOG" | head -1)"
+        status=1
+    fi
+    # A pipe as a shell makes one: across a fork, onto standard input and
+    # output, with a slow writer, a slow reader, two readers and none.
+    if grep -qF "hosted pipes ok: 5000 bytes each way between processes" "$LOG"; then
+        pass "pipes between hosted processes carried every byte, and ended when their writers did"
+    else
+        fail "pipes between hosted processes: $(grep -aoE 'hosted pipes .{0,120}' "$LOG" | head -1)"
         status=1
     fi
     # The kernel's own count, which no answer the adapter gives can stand in

@@ -370,6 +370,7 @@ extern "C" fn hosted_main(stack: *const u64) -> ! {
     refuse_and_leave_nothing();
     kill_a_program_that_execed();
     outlive_the_domain_table();
+    pipe_between_processes();
 
     // **RFC 0068's demonstration: run a command through somebody else's
     // shell.** Everything below this line was built for it -- RFC 0059 made
@@ -560,8 +561,6 @@ fn linger() -> ! {
 fn kill_a_program_that_execed() {
     const SELF: &[u8] = b"/hosted\0";
     const SIGKILL: u64 = 9;
-    /// `dup2(from, to)`.
-    const DUP2: u64 = 33;
 
     let mut line = Line::new();
     line.put(b"hosted kill exec ");
@@ -620,6 +619,241 @@ fn kill_a_program_that_execed() {
         line.number(u64::from(status));
     }
     line.put(b"\n");
+    line.flush();
+}
+
+/// `dup2(from, to)`.
+const DUP2: u64 = 33;
+
+/// Forks a child that runs `act` on the pipe's two ends and exits with what it
+/// returns, **closing nothing**: a process that ends closes what it held, and
+/// that is one of the things tested. Answers the child, or 0 if there is none.
+fn fork_on_pipe(ends: [u32; 2], act: fn(u64, u64) -> u64) -> u64 {
+    let child = syscall(nr::FORK, 0, 0, 0);
+    if child == 0 {
+        let status = act(u64::from(ends[0]), u64::from(ends[1]));
+        syscall(nr::EXIT_GROUP, status, 0, 0);
+    }
+    if (child as i64) < 0 { 0 } else { child }
+}
+
+/// The exit status of `child`, or 255 if it did not exit.
+fn status_of(child: u64) -> u64 {
+    let mut status = 0u32;
+    if syscall(nr::WAIT4, child, (&raw mut status) as u64, 0) != child || status & 0x7f != 0 {
+        return 255;
+    }
+    u64::from(status >> 8)
+}
+
+/// Sleeps long enough for another process to have parked.
+fn a_moment() {
+    let fifty_ms = [0u64, 50_000_000];
+    syscall(nr::NANOSLEEP, fifty_ms.as_ptr() as u64, 0, 0);
+}
+
+/// How many bytes [`pipe_between_processes`] sends through one pipe: about ten
+/// times what the adapter's ring holds, so its writer has to wait for room.
+const PIPED: u64 = 5000;
+
+/// Reads `from` to its end; answers how many bytes came and whether each was
+/// the one that should have.
+fn drain(from: u64) -> (u64, bool) {
+    let mut bytes = [0u8; 200];
+    let (mut total, mut right) = (0u64, true);
+    loop {
+        let read = syscall(nr::READ, from, bytes.as_mut_ptr() as u64, 200);
+        if read == 0 || read > 200 {
+            return (total, right && read == 0);
+        }
+        for byte in bytes.iter().take(read as usize) {
+            right &= *byte == (total % 251) as u8;
+            total += 1;
+        }
+    }
+}
+
+/// Writes the [`PIPED`] bytes [`drain`] expects. A `write` that takes nothing
+/// is a failure and not a reason to ask again: Linux's never answers 0.
+fn fill(to: u64) -> bool {
+    let mut sent = 0u64;
+    while sent < PIPED {
+        let mut bytes = [0u8; 200];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = ((sent + index as u64) % 251) as u8;
+        }
+        let wrote = syscall(nr::WRITE, to, bytes.as_ptr() as u64, 200.min(PIPED - sent));
+        if wrote == 0 || wrote > 200 {
+            return false;
+        }
+        sent += wrote;
+    }
+    true
+}
+
+/// The monotonic clock, in whole seconds.
+fn seconds() -> u64 {
+    const CLOCK_GETTIME: u64 = 228;
+    let mut now = [0u64; 2];
+    syscall(CLOCK_GETTIME, 1, now.as_mut_ptr() as u64, 0);
+    now[0]
+}
+
+/// Writes until a write is refused; answers the errno.
+fn fill_for_ever(read: u64, write: u64) -> u64 {
+    syscall(nr::CLOSE, read, 0, 0);
+    let bytes = [0u8; 200];
+    loop {
+        let wrote = syscall(nr::WRITE, write, bytes.as_ptr() as u64, 200);
+        if wrote == 0 || wrote > 200 {
+            return wrote.wrapping_neg() & 0xff;
+        }
+    }
+}
+
+/// **A pipe between two processes, as a shell makes one.**
+///
+/// Until 2026-12-25 `bin/linuxd` did not count the copies of a pipe's ends that
+/// `fork` and `dup2` make, so it closed the pipe when the shell closed its own,
+/// and `echo a | while read l` delivered nothing. Six arrangements, each of
+/// which stops in a different place if one rule is missing.
+fn pipe_between_processes() {
+    const EPIPE: u64 = 32;
+    const SIGPIPE: u64 = 13;
+    const RT_SIGACTION: u64 = 13;
+    const POLL: u64 = 7;
+    // Every child is collected whatever else went wrong: one left behind keeps
+    // its place among the adapter's thirty-two processes.
+    let mut line = Line::new();
+    line.put(b"hosted pipes ");
+    let mut wrong = 0u64;
+
+    // 1: standard output is the pipe, the parent has closed its own end, and
+    // the writer is slow. End of file only when the writer has ended.
+    let mut ends = [0u32; 2];
+    syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0);
+    let writer = fork_on_pipe(ends, |read, write| {
+        syscall(DUP2, write, 1, 0);
+        syscall(nr::CLOSE, write, 0, 0);
+        syscall(nr::CLOSE, read, 0, 0);
+        a_moment();
+        u64::from(!fill(1))
+    });
+    syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+    let first = drain(u64::from(ends[0]));
+    if (first, status_of(writer)) != ((PIPED, true), 0) {
+        wrong |= 1;
+    }
+    syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+
+    // 2: standard input is the pipe, and the reader is slow, so the writer
+    // fills it and waits.
+    syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0);
+    let reader = fork_on_pipe(ends, |read, write| {
+        syscall(DUP2, read, 0, 0);
+        syscall(nr::CLOSE, read, 0, 0);
+        syscall(nr::CLOSE, write, 0, 0);
+        a_moment();
+        u64::from(drain(0) != (PIPED, true))
+    });
+    syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+    let filled = fill(u64::from(ends[1]));
+    syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+    if (filled, status_of(reader)) != (true, 0) {
+        wrong |= 2;
+    }
+
+    // 3: two readers asleep on one pipe, and both are told it has ended.
+    syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0);
+    let wait_for_end = |read: u64, write: u64| {
+        syscall(nr::CLOSE, write, 0, 0);
+        u64::from(drain(read) != (0, true))
+    };
+    let pair = [
+        fork_on_pipe(ends, wait_for_end),
+        fork_on_pipe(ends, wait_for_end),
+    ];
+    a_moment();
+    syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+    if pair.map(status_of) != [0, 0] {
+        wrong |= 4;
+    }
+    syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+
+    // 4: a writer asleep on a full pipe is told when nobody is left to read:
+    // by SIGPIPE, which ends it, or by EPIPE if it ignores that.
+    syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0);
+    let ended = fork_on_pipe(ends, fill_for_ever);
+    let ignoring = fork_on_pipe(ends, |read, write| {
+        // `struct sigaction`: SIG_IGN, no flags, no restorer, no mask.
+        let ignore = [1u64, 0, 0, 0];
+        syscall4(RT_SIGACTION, SIGPIPE, ignore.as_ptr() as u64, 0, 8);
+        fill_for_ever(read, write)
+    });
+    a_moment();
+    syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+    let mut signalled = 0u32;
+    syscall(nr::WAIT4, ended, (&raw mut signalled) as u64, 0);
+    if (u64::from(signalled), status_of(ignoring)) != (SIGPIPE, EPIPE) {
+        wrong |= 8;
+    }
+    syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+
+    // 5: more pipes, one after another, than the adapter has. Each is left
+    // for the child's exit to close.
+    for _ in 0..20 {
+        if syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0) != 0 {
+            wrong |= 16;
+            break;
+        }
+        let writer = fork_on_pipe(ends, |_, write| {
+            let byte = [0u8];
+            u64::from(syscall(nr::WRITE, write, byte.as_ptr() as u64, 1) != 1)
+        });
+        syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+        if (drain(u64::from(ends[0])), status_of(writer)) != ((1, true), 0) {
+            wrong |= 16;
+        }
+        syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+    }
+
+    // 6: `poll` sleeps on an empty pipe and wakes when it is written: with no
+    // timeout, and with one far longer than the writer takes.
+    for timeout in [u64::MAX, 20_000] {
+        syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0);
+        let writer = fork_on_pipe(ends, |_, write| {
+            a_moment();
+            let byte = [0u8];
+            u64::from(syscall(nr::WRITE, write, byte.as_ptr() as u64, 1) != 1)
+        });
+        syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+        // `struct pollfd`: the descriptor, then `events` = POLLIN.
+        let mut watched = [ends[0], 1u32];
+        let started = seconds();
+        let ready = syscall(POLL, watched.as_mut_ptr() as u64, 1, timeout);
+        let early = seconds() - started < 10;
+        let read = drain(u64::from(ends[0]));
+        if (ready, early, read, status_of(writer)) != (1, true, (1, true), 0) {
+            wrong |= 32;
+        }
+        syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+    }
+
+    if wrong == 0 {
+        line.put(b"ok: ");
+        line.number(PIPED);
+        line.put(
+            b" bytes each way between processes, both sleepers woken, SIGPIPE and EPIPE told, poll woken, 20 in a row\n",
+        );
+    } else {
+        line.put(b"WRONG: arrangements ");
+        line.number(wrong);
+        line.put(
+            b" (1 output, 2 input, 4 two readers, 8 no reader, 16 many, 32 poll); the first read ",
+        );
+        line.number(first.0);
+        line.put(b" bytes\n");
+    }
     line.flush();
 }
 

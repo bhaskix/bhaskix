@@ -122,7 +122,7 @@ runs everything CI runs: formatting, lints, the host tests, the project's
 invariant gates, and every boot lane — each boot checks hundreds of lines of the
 machine's own report. It is serial on purpose and takes a while: about 43
 minutes on the machine these pages were checked on, with its build caches warm,
-counting 2,780 passing checks and 1,544 host tests (2026-12-25; the checks counted as the
+counting 2,795 passing checks and 1,546 host tests (2026-12-25; the checks counted as the
 README counts them -- 2,718 and 1,538 on 2026-11-06, and this page gave 2,664 on 2026-11-05,
 by a rule that left out the gates' own lines). From empty
 caches it took 36 minutes on 2026-10-30, when it counted 2,542 and 1,452; the
