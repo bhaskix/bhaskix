@@ -305,9 +305,27 @@ pub enum DomainError {
     AuditFull,
 }
 
-/// A domain's identity. Dense, and reused after destruction.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct DomainId(u32);
+/// A domain's identity: its slot in the table, which is reused, and -- when it
+/// came from whoever created the domain -- which incarnation of the slot.
+///
+/// **An id that knows its incarnation cannot end another one.** Most of the
+/// kernel's own probes start a program, wait for it, and [`destroy`] its
+/// domain; the program has usually ended itself by then, and a domain the
+/// kernel made frees its slot at once. Until 2026-12-25 an id was the slot
+/// alone, so that `destroy` ended whatever had been created there since.
+///
+/// Two ids are equal when they name one slot, as they always were: comparing
+/// one from a capability with one from [`create`] has to keep working.
+#[derive(Clone, Copy, Debug)]
+pub struct DomainId(u32, Option<u32>);
+
+impl PartialEq for DomainId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for DomainId {}
 
 impl DomainId {
     /// The raw index.
@@ -319,10 +337,17 @@ impl DomainId {
     /// Rebuilds an identity from a raw index.
     ///
     /// Does not check that the domain exists; every operation taking one
-    /// resolves it against the table and fails if it does not.
+    /// resolves it against the table and fails if it does not. It names
+    /// whoever holds the slot, so it is for a caller that knows the domain is
+    /// still there: a thread of it, or the holder of a capability to it.
     #[must_use]
     pub const fn from_u32(id: u32) -> Self {
-        Self(id)
+        Self(id, None)
+    }
+
+    /// The domain that is, or was, incarnation `generation` of slot `id`.
+    const fn exactly(id: u32, generation: u32) -> Self {
+        Self(id, Some(generation))
     }
 }
 
@@ -864,7 +889,7 @@ impl Domain {
     /// fault path charges without the table lock — see [`FrameBudget`].
     #[must_use]
     pub fn charged_frames(&self) -> u64 {
-        budget_of(DomainId(self.id)).map_or(0, FrameBudget::charged)
+        budget_of(DomainId::from_u32(self.id)).map_or(0, FrameBudget::charged)
     }
 
     /// Capabilities charged against this domain's envelope.
@@ -882,7 +907,7 @@ impl Domain {
     /// This domain's identity.
     #[must_use]
     pub const fn id(&self) -> DomainId {
-        DomainId(self.id)
+        DomainId::exactly(self.id, self.generation)
     }
 
     /// Which incarnation of this table slot the domain is.
@@ -1196,7 +1221,32 @@ pub fn ended_by_last_thread(id: DomainId) -> bool {
     end(id, Ending::Exited)
 }
 
-/// Releases a dead domain's slot.
+/// Revokes every capability naming the domain in slot `id`, before the slot
+/// can be anybody else's.
+///
+/// **A `Domain` capability names a slot number and no generation**, so one that
+/// outlived its domain named whoever took the slot next, with every right it
+/// was made with. `bin/linuxd` is given such a handle for each hosted domain,
+/// and nothing took it back until another *hosted* domain landed in the slot --
+/// so a native program in between was one the adapter could have written into
+/// or ended. Found by reading, 2026-12-25; [`crate::cap::Arena`] already did
+/// this for a `Memory` object's death and did not for a domain's.
+///
+/// Called with the table lock held, which is what makes "before" true:
+/// [`create_under`] needs it to hand the slot out. No quota is released: a
+/// charge follows the slot in the holder's CSpace, which still holds the dead
+/// reference until the holder empties it.
+fn revoke_names(id: DomainId) {
+    let mut tally = [0u32; cap::MAX_OWNERS];
+    cap::with_arena(|arena| {
+        arena.revoke_roots_naming(
+            ObjectRef::new(ObjectKind::Domain, u64::from(id.0)),
+            &mut tally,
+        )
+    });
+}
+
+/// Releases a dead domain's slot, and revokes what still names it.
 ///
 /// Returns whether there was something to reap. Refuses a domain that is still
 /// running: reaping is what *follows* an ending, and a call that could do both
@@ -1213,7 +1263,27 @@ pub fn reap(id: DomainId) -> bool {
     domain.notify = None;
     domain.parent = u32::MAX;
     domain.children = 0;
+    revoke_names(id);
+    REAPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// Domains given back by whoever made them, for the boot report.
+static REAPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many domains have been reaped, and how many have ended and not been.
+///
+/// The second is what fills the table: such a domain keeps its slot, and until
+/// 2026-12-25 every process `bin/linuxd` made was one for the rest of the boot.
+#[must_use]
+pub fn reaped_and_waiting() -> (u64, usize) {
+    let table = TABLE.lock();
+    let waiting = table
+        .domains
+        .iter()
+        .filter(|domain| !domain.live && domain.ended.is_some())
+        .count();
+    (REAPED.load(core::sync::atomic::Ordering::Relaxed), waiting)
 }
 
 /// Asks to be told when `id` ends.
@@ -1280,7 +1350,7 @@ pub fn child_of(parent: DomainId) -> Option<DomainId> {
         .domains
         .iter()
         .find(|domain| domain.live && domain.parent == parent.0)
-        .map(|domain| DomainId(domain.id))
+        .map(|domain| domain.id())
 }
 
 /// A live domain's name, copied so it outlives the table lock.
@@ -1409,12 +1479,12 @@ pub fn create_under(
     // lock this call holds. Here and nowhere else: a cap that could be raised
     // after a domain had threads would be a domain raising its own limit if it
     // ever reached a capability that did it.
-    if let Some(budget) = budget_of(DomainId(id)) {
+    if let Some(budget) = budget_of(DomainId::from_u32(id)) {
         budget.open(envelope.memory_frames);
     }
     // Beside the budget and for the same reason: a slot's next occupant must
     // not inherit what the last one did.
-    forget_calls(DomainId(id));
+    forget_calls(DomainId::from_u32(id));
     table.created += 1;
 
     // After the child exists, so a failure above leaves nothing charged. The
@@ -1436,7 +1506,7 @@ pub fn create_under(
         target: crate::audit::name(id, generation),
         ..AuditRecord::default()
     });
-    Ok(DomainId(id))
+    Ok(DomainId::exactly(id, generation))
 }
 
 /// Destroys a domain, revoking everything derived from its root capability.
@@ -1458,7 +1528,27 @@ pub fn destroy(id: DomainId) -> bool {
 /// # Errors
 ///
 /// Returns whether the domain existed.
+///
+/// Ends nothing, and answers false, if `id` names an incarnation that is over
+/// — see [`DomainId`].
 pub fn end(id: DomainId, reason: Ending) -> bool {
+    // **The slot stays this domain's until this returns.** Most of what
+    // follows is done by slot number and before the table is locked, so a
+    // domain that ended by another road half way through must not have its
+    // slot given away under it.
+    crate::sched::while_leaving(id.0, || {
+        let there = TABLE.lock().domains.get(id.0 as usize).is_some_and(|slot| {
+            slot.live
+                && id
+                    .1
+                    .is_none_or(|incarnation| incarnation == slot.generation)
+        });
+        there && end_there(id, reason)
+    })
+}
+
+/// [`end`], once `id` is known to name a live domain whose slot is held.
+fn end_there(id: DomainId, reason: Ending) -> bool {
     // The audit log's room, which an ending is never refused (RFC 0101):
     // refusing it would leave the domain's authority in place. And who ended
     // it, read before any lock is held, because `current_domain` takes a
@@ -1564,6 +1654,11 @@ pub fn end(id: DomainId, reason: Ending) -> bool {
                 .domains
                 .get(parent as usize)
                 .is_some_and(|owner| owner.live);
+        if !watched {
+            // Nobody will reap it, so the slot is free the moment this lock is
+            // given up, and nothing may still name it by then.
+            revoke_names(id);
+        }
         let domain = &mut table.domains[id.0 as usize];
         domain.ended = watched.then_some(reason);
         // The dialect dies with the domain: a reused slot must never inherit
@@ -1630,7 +1725,7 @@ pub fn end(id: DomainId, reason: Ending) -> bool {
         //
         // Collected rather than destroyed here, because destroying takes this
         // same lock.
-        let mut children = [0u32; MAX_DOMAINS];
+        let mut children = [DomainId::from_u32(0); MAX_DOMAINS];
         let mut count = 0;
         for domain in &table.domains {
             if domain.live
@@ -1638,7 +1733,7 @@ pub fn end(id: DomainId, reason: Ending) -> bool {
                 && domain.parent_generation == mine
                 && count < children.len()
             {
-                children[count] = domain.id;
+                children[count] = domain.id();
                 count += 1;
             }
         }
@@ -1665,7 +1760,7 @@ pub fn end(id: DomainId, reason: Ending) -> bool {
     // `spawn` and this is the mechanism, and the mechanism should not depend
     // on the policy staying that way.
     for child in children.iter().take(count) {
-        destroy(DomainId(*child));
+        destroy(*child);
     }
 
     // Outside the table lock: revocation takes the capability arena, and
@@ -1786,7 +1881,7 @@ pub fn from_capability(slot: SlotRef) -> Option<DomainId> {
     if object.kind != ObjectKind::Domain {
         return None;
     }
-    let id = DomainId(u32::try_from(object.id).ok()?);
+    let id = DomainId::from_u32(u32::try_from(object.id).ok()?);
     with(id, |_| ()).map(|()| id)
 }
 
@@ -1915,7 +2010,7 @@ pub fn frames_charged_summary() -> (u64, Name, u64, u64, usize) {
     let mut silent = 0usize;
     let mut fullest: Option<(Name, u64, u64)> = None;
     for domain in table.domains.iter().filter(|domain| domain.live) {
-        let Some(budget) = budget_of(DomainId(domain.id)) else {
+        let Some(budget) = budget_of(DomainId::from_u32(domain.id)) else {
             continue;
         };
         let (charged, cap) = (budget.charged(), budget.cap());
@@ -2283,6 +2378,74 @@ mod tests {
         assert!(!may_dial(after.as_u32()), "a new domain starts ungranted");
         destroy(second);
         destroy(after);
+    }
+
+    /// The kernel's probes `destroy` a domain whose program has often ended it
+    /// already, and by then the slot can be somebody else's.
+    #[test]
+    fn an_id_does_not_end_the_next_domain_in_its_slot() {
+        let first = create("inc-a", ResourceEnvelope::new()).expect("a domain");
+        assert!(destroy(first));
+        // Whoever has the slot next, whichever domain that is: the tests share
+        // one table, so this one makes domains until the slot comes round.
+        let mut made = [None; MAX_DOMAINS];
+        let next = made.iter_mut().find_map(|slot| {
+            let id = create("inc-b", ResourceEnvelope::new()).ok()?;
+            *slot = Some(id);
+            (id == first).then_some(id)
+        });
+        if let Some(next) = next {
+            assert!(!destroy(first), "ended a domain it does not name");
+            assert!(with(next, |domain| domain.name() == "inc-b") == Some(true));
+        }
+        for id in made.iter().flatten() {
+            assert!(destroy(*id));
+        }
+        assert!(next.is_some(), "the slot never came round");
+    }
+
+    /// A `Domain` capability names a slot number, so none may outlive the
+    /// domain into the slot's next occupant -- nor one derived from it. Until
+    /// 2026-12-25 every one did.
+    #[test]
+    fn no_capability_naming_a_domain_reaches_the_slots_next_occupant() {
+        let name = |id: DomainId| {
+            cap::with_arena(|arena| {
+                let root = arena
+                    .insert_root(
+                        ObjectRef::new(ObjectKind::Domain, u64::from(id.as_u32())),
+                        Rights::ALL,
+                        0,
+                    )
+                    .expect("room for a root");
+                let derived = arena.derive(root, Rights::ALL, 0).expect("derivable");
+                [root, derived]
+            })
+        };
+        let live = |held: [SlotRef; 2]| {
+            cap::with_arena(|arena| held.map(|slot| arena.lookup(slot).is_some()))
+        };
+        let parent =
+            create("names-p", ResourceEnvelope::new().max_child_domains(1)).expect("a parent");
+
+        // One with a creator to tell: its slot is held for the reaping, and its
+        // names with it, because `RELEASE` is asked through one of them.
+        let child = create_under(Some(parent.as_u32()), "names-c", ResourceEnvelope::new())
+            .expect("a child");
+        let held = name(child);
+        assert!(destroy(child));
+        assert_eq!(live(held), [true, true], "still to be asked about");
+        assert!(reap(child));
+        assert_eq!(live(held), [false, false], "reaped, and still nameable");
+
+        // One with nobody to tell: its slot is free at once.
+        let alone = create("names-a", ResourceEnvelope::new()).expect("a domain");
+        let held = name(alone);
+        let bystander = name(parent);
+        assert!(destroy(alone));
+        assert_eq!(live(held), [false, false], "ended, and still nameable");
+        assert_eq!(live(bystander), [true, true], "another domain's names went");
+        destroy(parent);
     }
 
     /// Nothing that is not a live domain is granted, or reported granted.

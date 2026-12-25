@@ -859,8 +859,10 @@ a write commits*.
 - **A record whose domain slot is reused** is retired as killed rather than as exited-zero, because
   something outside ended it and nobody can say with what.
 
-**What is still not done**: an exec'd or forked domain is not *reaped* — its slot is held until the
-boot ends. `wait4` collects the **record**, which is what a parent reads; giving the domain's slot
+~~**What is still not done**~~ **Done 2026-12-25** (`bin/linuxd` keeps the capability across the exec
+and gives the domain back once it has ended; the paragraph below also undercounted it, because the
+slot that ran out was the machine's own table of sixty-four): an exec'd or forked domain is not
+*reaped* — its slot is held until the boot ends. `wait4` collects the **record**, which is what a parent reads; giving the domain's slot
 back needs the adapter to hold the child's `Domain` capability after the exec, and it drops it. That
 is a slot per exec, bounded by the envelope's sixteen, and it is named here rather than left for
 somebody to find at the seventeenth.

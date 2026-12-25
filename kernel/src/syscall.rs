@@ -3982,7 +3982,8 @@ fn spawn(frame: &SyscallFrame) -> Outcome {
     // The two are different things. Authority *inside* a domain dies with the
     // domain; a reference *to* a domain has to outlive it, or there is nobody
     // left to ask and nothing to reap with. So the handle is a root of its own,
-    // and `reap` is what revokes it.
+    // and `reap` is what revokes it -- it, and every other name for the slot.
+    // This said so from the start and it was not true until 2026-12-25.
     let granted = crate::cap::with_arena(|arena| {
         arena
             .insert_root(
@@ -4725,12 +4726,27 @@ fn domain_lifecycle(frame: &SyscallFrame) -> Option<Outcome> {
         }
 
         method::RELEASE => {
+            // **Whether this holder was charged for the capability**, asked
+            // while it is still live. One it derived was; the one `SPAWN`
+            // installed was not. The charge follows the slot, and this is the
+            // one way out of a CSpace that is not the common path, which gives
+            // the charge back for `DELETE` -- so a supervisor that released
+            // derived handles ran out of envelope one domain at a time.
+            let charged = domain::with(me, |owner| {
+                let slot = owner.cspace.get(frame.capability as usize)?;
+                cap::with_arena(|arena| arena.owner_of(slot))
+            })
+            .flatten()
+                == Some(me.as_u32());
             if domain::reap(target) {
                 // The capability goes with the slot. Leaving it would let a
                 // holder ask about a domain that has been reaped and get an
                 // answer about whatever took the slot next.
                 let removed = domain::with(me, |owner| {
                     owner.cspace.remove(frame.capability as usize);
+                    if charged {
+                        owner.release_capability();
+                    }
                 });
                 let _ = removed;
                 Outcome::ok(0)

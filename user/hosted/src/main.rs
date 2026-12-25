@@ -50,6 +50,18 @@ mod nr {
     pub const EXECVE: u64 = 59;
     /// `readlink(path, buf, size)`.
     pub const READLINK: u64 = 89;
+    /// `pipe(fds)`.
+    pub const PIPE: u64 = 22;
+    /// `nanosleep(request, remaining)`.
+    pub const NANOSLEEP: u64 = 35;
+    /// `clone(flags, stack, parent_tid, child_tid, tls)`.
+    pub const CLONE: u64 = 56;
+    /// `fork()`.
+    pub const FORK: u64 = 57;
+    /// `wait4(pid, status, options, rusage)`.
+    pub const WAIT4: u64 = 61;
+    /// `kill(pid, signal)`.
+    pub const KILL: u64 = 62;
 }
 
 /// `open` flags, from this machine's own headers.
@@ -101,6 +113,11 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 /// One Linux system call.
 fn syscall(number: u64, one: u64, two: u64, three: u64) -> u64 {
+    syscall4(number, one, two, three, 0)
+}
+
+/// One Linux system call with a fourth argument, which goes in `r10`.
+fn syscall4(number: u64, one: u64, two: u64, three: u64, four: u64) -> u64 {
     let result: u64;
     // SAFETY: the Linux `x86_64` convention — number in `rax`, arguments in
     // `rdi`, `rsi`, `rdx`, result in `rax`, and `rcx` and `r11` clobbered by
@@ -114,6 +131,7 @@ fn syscall(number: u64, one: u64, two: u64, three: u64) -> u64 {
             in("rdi") one,
             in("rsi") two,
             in("rdx") three,
+            in("r10") four,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -243,6 +261,10 @@ extern "C" fn hosted_main(stack: *const u64) -> ! {
     // detect, and the bounds that keep it from running away are the counts it
     // reads and `length_of`'s cap.
     let argc = unsafe { word(stack) };
+    if argc == 1 {
+        // Started by [`kill_a_program_that_execed`], as the program to kill.
+        linger();
+    }
     let mut at = 1usize;
 
     line.put(b" args");
@@ -344,6 +366,11 @@ extern "C" fn hosted_main(stack: *const u64) -> ! {
     // where nothing may be written.
     write_and_read_back();
 
+    // What a process that failed, ended or was killed leaves behind.
+    refuse_and_leave_nothing();
+    kill_a_program_that_execed();
+    outlive_the_domain_table();
+
     // **RFC 0068's demonstration: run a command through somebody else's
     // shell.** Everything below this line was built for it -- RFC 0059 made
     // `execve` resolve a real path, RFC 0064 took away the loader's window,
@@ -426,6 +453,217 @@ fn reads_back(path: &[u8], expected: &[u8]) -> bool {
     }
     let _ = syscall(nr::CLOSE, descriptor, 0, 0);
     &buffer[..have] == expected
+}
+
+/// How many times each refusal below is asked for: more than the sixteen
+/// children `bin/linuxd` may have alive at once, so a domain left behind by
+/// each would refuse the rest.
+const REFUSALS: u64 = 20;
+
+/// **An `execve` or a `fork` that fails leaves nothing behind.**
+///
+/// Both make a domain before they can fail, and until 2026-12-25 neither ended
+/// the domain it had made. Sixteen failures and no hosted program could start
+/// another for the rest of the boot. The first sign was one CI boot whose
+/// BusyBox could not fork.
+///
+/// The `execve` is of a file that is not a program. The `fork` is glibc's
+/// `clone` with a tid word at an address nothing is mapped at, which this
+/// system answers `EFAULT` once the child is built.
+fn refuse_and_leave_nothing() {
+    /// Text, so the ELF parser refuses it -- after the domain is made.
+    const TEXT: &[u8] = b"/inner\0";
+    /// `CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | SIGCHLD`, as glibc's
+    /// `fork` asks.
+    const GLIBC_FORK: u64 = 0x0120_0011;
+    /// Below every mapping a hosted program has.
+    const NOWHERE: u64 = 0x1000;
+    const ENOEXEC: u64 = 8;
+    const EFAULT: u64 = 14;
+
+    let argv = [TEXT.as_ptr() as u64, 0];
+    let envp = [0u64];
+    report_refusals(b"exec", ENOEXEC, || {
+        syscall(
+            nr::EXECVE,
+            TEXT.as_ptr() as u64,
+            argv.as_ptr() as u64,
+            envp.as_ptr() as u64,
+        )
+    });
+    report_refusals(b"fork", EFAULT, || {
+        let made = syscall4(nr::CLONE, GLIBC_FORK, 0, 0, NOWHERE);
+        if made == 0 {
+            // A child that should not exist says nothing and goes.
+            syscall(nr::EXIT_GROUP, 0, 0, 0);
+        }
+        made
+    });
+}
+
+/// Asks [`REFUSALS`] times and says how many answered `expected`, and what the
+/// first that did not said.
+fn report_refusals(what: &[u8], expected: u64, ask: impl Fn() -> u64) {
+    let mut line = Line::new();
+    line.put(b"hosted failed ");
+    line.put(what);
+    for asked in 0..REFUSALS {
+        let answer = ask();
+        if answer != expected.wrapping_neg() {
+            line.put(b" WRONG: number ");
+            line.number(asked + 1);
+            line.put(b" answered ");
+            if (answer as i64) < 0 {
+                line.put(b"errno ");
+                line.number(answer.wrapping_neg());
+            } else {
+                line.number(answer);
+            }
+            line.put(b"\n");
+            line.flush();
+            return;
+        }
+    }
+    line.put(b" ok: ");
+    line.number(REFUSALS);
+    line.put(b" in a row answered errno ");
+    line.number(expected);
+    line.put(b"\n");
+    line.flush();
+}
+
+/// The descriptor [`linger`] is given by its parent, which reads the other end.
+const LINGER_FD: u64 = 60;
+
+/// The program [`kill_a_program_that_execed`] kills: says it is running, waits
+/// a second, and says so again if nothing stopped it.
+fn linger() -> ! {
+    let up = *b"u";
+    let _ = syscall(nr::WRITE, LINGER_FD, up.as_ptr() as u64, 1);
+    let second = [1u64, 0];
+    syscall(nr::NANOSLEEP, second.as_ptr() as u64, 0, 0);
+    write(b"hosted linger STILL RUNNING after the kill that said it ended it\n");
+    syscall(nr::EXIT_GROUP, 0, 0, 0);
+    #[allow(clippy::empty_loop)]
+    loop {}
+}
+
+/// **`kill` ends the program a process became, not the one it was.**
+///
+/// A shell's every child is a `fork` that then `execve`s, and an `execve` here
+/// is a new domain. The adapter ends a process through a capability to its
+/// domain, and until 2026-12-25 it kept the one from the `fork`: `kill`
+/// answered success, `wait4` reported the signal, and the program ran on. So
+/// the parent's two answers are not the test. The killed program is: it prints
+/// a line a second later if it is still there to print it, and
+/// `boot-test.sh` requires that line absent.
+fn kill_a_program_that_execed() {
+    const SELF: &[u8] = b"/hosted\0";
+    const SIGKILL: u64 = 9;
+    /// `dup2(from, to)`.
+    const DUP2: u64 = 33;
+
+    let mut line = Line::new();
+    line.put(b"hosted kill exec ");
+    let mut ends = [0u32; 2];
+    if syscall(nr::PIPE, ends.as_mut_ptr() as u64, 0, 0) != 0 {
+        line.put(b"WRONG: no pipe\n");
+        line.flush();
+        return;
+    }
+    let child = syscall(nr::FORK, 0, 0, 0);
+    if child == 0 {
+        let argv = [SELF.as_ptr() as u64, 0];
+        let envp = [0u64];
+        syscall(DUP2, u64::from(ends[1]), LINGER_FD, 0);
+        let refused = syscall(
+            nr::EXECVE,
+            SELF.as_ptr() as u64,
+            argv.as_ptr() as u64,
+            envp.as_ptr() as u64,
+        );
+        // The parent waits for a byte either way, and prints the errno if this
+        // was the one that came.
+        let down = *b"x";
+        syscall(nr::WRITE, u64::from(ends[1]), down.as_ptr() as u64, 1);
+        syscall(nr::EXIT_GROUP, refused.wrapping_neg(), 0, 0);
+    }
+    if (child as i64) < 0 {
+        line.put(b"WRONG: fork errno ");
+        line.number(child.wrapping_neg());
+        line.put(b"\n");
+        line.flush();
+        return;
+    }
+    // Its byte says the exec happened and the new program runs. This end of the
+    // pipe stays open until then: the adapter does not count the child's copy
+    // of a pipe's end, so closing this one reads as end of file (filed
+    // 2026-12-25).
+    let mut up = [0u8; 1];
+    let read = syscall(nr::READ, u64::from(ends[0]), up.as_mut_ptr() as u64, 1);
+    syscall(nr::CLOSE, u64::from(ends[0]), 0, 0);
+    syscall(nr::CLOSE, u64::from(ends[1]), 0, 0);
+    let killed = syscall(nr::KILL, child, SIGKILL, 0);
+    let mut status = 0u32;
+    let waited = syscall(nr::WAIT4, child, (&raw mut status) as u64, 0);
+    if read == 1 && up[0] == b'u' && killed == 0 && waited == child {
+        line.put(b"said: status ");
+        line.number(u64::from(status));
+    } else {
+        line.put(b"WRONG: read ");
+        line.number(read);
+        line.put(b" kill ");
+        line.number(killed);
+        line.put(b" wait4 ");
+        line.number(waited);
+        line.put(b" status ");
+        line.number(u64::from(status));
+    }
+    line.put(b"\n");
+    line.flush();
+}
+
+/// **More processes in one boot than the machine has domains.**
+///
+/// A domain that ends keeps its slot until its creator gives it back, and
+/// `bin/linuxd` never did: at a BusyBox prompt the forty-fifth command was
+/// refused, and so was everything after it. Sixty-four, one at a time, is the
+/// whole domain table on its own.
+fn outlive_the_domain_table() {
+    const PROCESSES: u64 = 64;
+
+    let mut line = Line::new();
+    line.put(b"hosted many ");
+    for number in 0..PROCESSES {
+        let child = syscall(nr::FORK, 0, 0, 0);
+        if child == 0 {
+            syscall(nr::EXIT_GROUP, 0, 0, 0);
+        }
+        let mut status = 1u32;
+        if (child as i64) < 0
+            || syscall(nr::WAIT4, child, (&raw mut status) as u64, 0) != child
+            || status != 0
+        {
+            line.put(b"WRONG: process ");
+            line.number(number + 1);
+            line.put(b" of ");
+            line.number(PROCESSES);
+            if (child as i64) < 0 {
+                line.put(b" refused errno ");
+                line.number(child.wrapping_neg());
+            } else {
+                line.put(b" was not collected, status ");
+                line.number(u64::from(status));
+            }
+            line.put(b"\n");
+            line.flush();
+            return;
+        }
+    }
+    line.put(b"ok: ");
+    line.number(PROCESSES);
+    line.put(b" processes forked, ended and collected one after another\n");
+    line.flush();
 }
 
 /// Replaces this program with BusyBox, running one command.

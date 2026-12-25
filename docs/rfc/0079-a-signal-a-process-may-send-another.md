@@ -333,7 +333,11 @@ same confusion cost a day one file up, where the kernel's truncated reader made
 2. ~~The adapter retains a domain capability per hosted process, and gives it
    back.~~ **Done 2026-09-15** — see *What retaining a capability actually
    took*. One boot gate, both halves armed: forcing the derive to fail reads
-   `peak 0`, and removing the releases reads `2 held, peak 2`.
+   `peak 0`, and removing the releases reads `2 held, peak 2`. **Corrected
+   2026-12-25: it kept the wrong one after an `execve`.** The record still named
+   the domain the process had left, so step 3's `kill` of a forked process that
+   had exec'd answered success and the program ran on. The slot now follows the
+   process, with a gate that listens for the killed program.
 3. ~~`kill(2)` in `bin/linuxd`, calling `may_signal` and then `method::END` on
    the kept capability, for `SIGKILL`, `SIGTERM` and `0`.~~ **Done 2026-09-15**,
    with `kill(-pgid, sig)` over the group and `kill(-1, sig)` refused.

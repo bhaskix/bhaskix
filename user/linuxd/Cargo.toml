@@ -296,7 +296,10 @@ asm_budget = 3
 # their child execs or ends -- one accessor, the same single-threaded statement.
 # The park reuses the wake pool, and the decision about a child's end is
 # `bhaskix-personality`'s, which forbids `unsafe`.
-unsafe_budget = 143
+# 144 on 2026-12-25, up one: the write of the record that says which step
+# refused a fork's child. Reaping the domains themselves is capability
+# invocations, and costs none.
+unsafe_budget = 144
 # Up five for RFC 0005 step 9's datagram page: the volatile writes that stage
 # a payload into it, the volatile reads that take one back out, and the static
 # that remembers whether it has been mapped.

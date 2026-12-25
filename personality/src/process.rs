@@ -490,6 +490,12 @@ impl Process {
         // address — would keep that knowledge across the exec that was supposed
         // to be a new program.
         self.mmap_next = base;
+        // **The capability to the old domain does not end the new one.** This
+        // was carried across until 2026-12-25, so a `kill` of any process that
+        // had exec'd -- every command a shell runs -- ended a domain already
+        // gone, answered success, and left the program running. The adapter
+        // sets the new one, as it does for a fork's child.
+        self.domain_slot = 0;
         self.domain = domain;
         self.generation = generation;
         // **The old image's memory is not the new one's.** An exec replaces the
@@ -875,6 +881,19 @@ impl Processes {
         }
         self.slots[index] = None;
         Ok(())
+    }
+
+    /// Clears `slot` from whichever record holds it, because the adapter has
+    /// given it back.
+    ///
+    /// **A record left naming a slot that was given back names the next
+    /// process to be put there**, and a `kill` of the one would end the other.
+    pub fn forget_domain_slot(&mut self, slot: u64) {
+        for process in self.slots.iter_mut().flatten() {
+            if process.domain_slot == slot {
+                process.domain_slot = 0;
+            }
+        }
     }
 
     /// How many records are held, live and zombie together.
@@ -1664,6 +1683,27 @@ mod aslr_tests {
         after.exec_into(7, 2, fresh, |_, _| {});
         assert_eq!(after.mmap_next, fresh, "exec kept the old layout");
         assert_ne!(after.mmap_next, parent.mmap_next, "exec did not move it");
+    }
+
+    #[test]
+    fn an_exec_does_not_carry_the_capability_to_the_domain_it_left() {
+        let mut process = Process::new(2, 1, 5, 1);
+        process.domain_slot = 40;
+        process.exec_into(6, 1, 0x7000_0000_0000, |_, _| {});
+        assert_eq!(process.domain_slot, 0);
+    }
+
+    #[test]
+    fn a_slot_given_back_is_named_by_no_record() {
+        let mut processes = super::Processes::new();
+        let first = processes.admit(0, 3, 0).expect("room");
+        let second = processes.admit(0, 4, 0).expect("room");
+        for (pid, slot) in [(first, 40), (second, 41)] {
+            processes.by_pid_mut(pid).expect("there").domain_slot = slot;
+        }
+        processes.forget_domain_slot(40);
+        let slot = |pid| processes.by_pid(pid).expect("there").domain_slot;
+        assert_eq!((slot(first), slot(second)), (0, 41));
     }
 
     #[test]

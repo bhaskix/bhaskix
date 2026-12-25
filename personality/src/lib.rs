@@ -338,6 +338,29 @@ pub mod report {
     /// How many words [`LOAD_AT`] holds.
     pub const LOAD_WORDS: usize = 6;
 
+    /// The refused-fork record (2026-12-25): word 0 counts the forks
+    /// `bin/linuxd` could not build a child for, and word 1 says about the last
+    /// which step refused, in its high half, and the status, in its low.
+    ///
+    /// A hosted `fork` that fails for want of anything answers one `ENOMEM`,
+    /// and CI run 915's could have been any of seven refusals.
+    pub const FORK_REFUSED_AT: usize = LOAD_AT + LOAD_WORDS * 8;
+
+    /// How many words [`FORK_REFUSED_AT`] holds.
+    pub const FORK_REFUSED_WORDS: usize = 2;
+
+    /// The steps word 1 of [`FORK_REFUSED_AT`] names, from 1; 0 is none.
+    pub const FORK_STEPS: [&str; 8] = [
+        "nothing",
+        "the Linux tag",
+        "no handle for the parent",
+        "copying the parent's space",
+        "no address for the trampoline",
+        "mapping the trampoline",
+        "writing the trampoline",
+        "starting the child's thread",
+    ];
+
     /// Where bulk staging begins.
     ///
     /// Rounded up from the end of the records, so the boundary is legible in a
@@ -385,7 +408,8 @@ pub mod report {
     const _: () = assert!(PROCESS_AT + PROCESS_WORDS * 8 <= BIND_AT);
     const _: () = assert!(BIND_AT + BIND_WORDS * 8 <= SIGNAL_AT);
     const _: () = assert!(SIGNAL_AT + SIGNAL_WORDS * 8 <= LOAD_AT);
-    const _: () = assert!(LOAD_AT + LOAD_WORDS * 8 <= SCRATCH_AT);
+    const _: () = assert!(LOAD_AT + LOAD_WORDS * 8 <= FORK_REFUSED_AT);
+    const _: () = assert!(FORK_REFUSED_AT + FORK_REFUSED_WORDS * 8 <= SCRATCH_AT);
     /// **A page is still two crossings.** Moving the scratch boundary is
     /// cheap only while this holds; the copy counts RFC 0036 measured assume
     /// it.

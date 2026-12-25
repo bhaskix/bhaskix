@@ -280,6 +280,24 @@ fn trace_fork(pid: u32, copied: u64) {
     }
 }
 
+/// Where the refused-fork record sits, last before the scratch.
+const FORK_REFUSED_RECORD_AT: u64 = REPORT_AT + report::FORK_REFUSED_AT as u64;
+
+/// How many forks this program could not build a child for.
+static FORKS_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records which of [`report::FORK_STEPS`] refused a fork and what it said,
+/// and answers the `ENOMEM` the caller is told whichever it was.
+fn refuse_fork(step: u64, status: u64) -> i64 {
+    let count = FORKS_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    let words: [u64; report::FORK_REFUSED_WORDS] = [count, step << 32 | (status & 0xffff_ffff)];
+    // SAFETY: inside the page `ATTACH` mapped from this program's own object,
+    // past the load record and before the scratch -- the layout is asserted in
+    // `bhaskix_personality::report`, and the array is the record's own width.
+    unsafe { core::ptr::write_volatile(FORK_REFUSED_RECORD_AT as *mut _, words) };
+    -12 // ENOMEM
+}
+
 /// Where the wait record sits, two words past the fork record.
 const WAIT_RECORD_AT: u64 = REPORT_AT + report::WAIT_AT as u64;
 
@@ -4197,7 +4215,21 @@ const DOMAIN_SLOTS: usize = bhaskix_abi::adapter::DOMAIN_COUNT;
 /// **Held for one reason: to be able to end the process.** Before RFC 0079 the
 /// adapter deleted each child's domain capability as soon as it was built, so
 /// it named no running hosted process and could not have stopped one.
-static mut DOMAIN_HELD: [bool; DOMAIN_SLOTS] = [false; DOMAIN_SLOTS];
+static mut DOMAIN_HELD: [DomainHold; DOMAIN_SLOTS] = [DomainHold::Free; DOMAIN_SLOTS];
+
+/// What a domain slot is for now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DomainHold {
+    /// Nothing is in it.
+    Free,
+    /// It holds a running process's domain, so the process can be ended.
+    Kept,
+    /// Its process has ended or `execve`d away, and the domain has not ended
+    /// yet: the reply that ends it is still to come. **Kept until it does**,
+    /// because only a holder of the capability can give the domain's slot in
+    /// the kernel's table back, and that table is the whole machine's.
+    Ending,
+}
 
 /// The most ever held at once.
 ///
@@ -4258,40 +4290,138 @@ fn claim_domain_slot() -> Option<u64> {
     // count in the boot report meaning what it says.
     reclaim_domain_slots();
     let held = domain_held();
-    let index = held.iter().position(|taken| !*taken)?;
-    held[index] = true;
+    let index = held.iter().position(|hold| *hold == DomainHold::Free)?;
+    held[index] = DomainHold::Kept;
     Some(DOMAIN_SLOT_FLOOR + index as u64)
 }
 
-/// Gives one back, deleting the capability with it.
+/// Gives one back, and with it the domain it names -- now if the domain has
+/// ended, and when it has if it has not.
 ///
-/// **The capability goes when the slot does.** A domain slot still holding a
-/// capability to a reaped domain would let this program end whatever took the
-/// domain's place, which is the shape of every reused-handle bug this tree has
-/// filed.
+/// **Until 2026-12-25 this deleted the capability and stopped there**, and a
+/// domain nobody can name is a domain nobody can reap: each hosted process
+/// that ended kept one of the machine's sixty-four slots for the rest of the
+/// boot. The forty-fifth command at a BusyBox prompt could not fork.
+///
+/// No record names the slot after this, so a slot reused is never reached
+/// through the process that had it before.
 fn release_domain_slot(slot: u64) {
-    if slot < DOMAIN_SLOT_FLOOR {
-        return;
-    }
-    let index = (slot - DOMAIN_SLOT_FLOOR) as usize;
-    let held = domain_held();
-    let Some(taken) = held.get_mut(index) else {
+    processes().forget_domain_slot(slot);
+    let Some(index) = domain_slot_index(slot) else {
         return;
     };
-    let _ = call(syscall::INVOKE, slot, method::DELETE, [0; 4]);
-    *taken = false;
+    if domain_held()[index] == DomainHold::Free {
+        return;
+    }
+    domain_held()[index] = DomainHold::Ending;
+    collect_domain_slot(index);
 }
 
-/// How many domain slots are held, for the boot report.
+/// Which entry of the table `slot` is, if it is one of them.
+fn domain_slot_index(slot: u64) -> Option<usize> {
+    let index = usize::try_from(slot.checked_sub(DOMAIN_SLOT_FLOOR)?).ok()?;
+    (index < DOMAIN_SLOTS).then_some(index)
+}
+
+/// Reaps the domain in one slot if it has ended, and frees the slot.
+///
+/// A domain still running is left alone. So is nothing else: a capability that
+/// can no longer be asked about names no domain, and keeping it would keep a
+/// slot for something that is gone.
+fn collect_domain_slot(index: usize) {
+    let slot = DOMAIN_SLOT_FLOOR + index as u64;
+    let answer = call(syscall::INVOKE, slot, method::INFO, [0; 4]);
+    if answer.status == status::OK && answer.args[0] == 0 {
+        return;
+    }
+    reap_domain(slot);
+    processes().forget_domain_slot(slot);
+    domain_held()[index] = DomainHold::Free;
+}
+
+/// Gives back the ended domain in `slot` and empties the slot. `RELEASE` does
+/// both; `DELETE` empties it where there was nothing to reap.
+fn reap_domain(slot: u64) {
+    if call(syscall::INVOKE, slot, method::RELEASE, [0; 4]).status != status::OK {
+        let _ = call(syscall::INVOKE, slot, method::DELETE, [0; 4]);
+    }
+}
+
+/// Ends the domain in [`CHILD`], which a `fork` or an `execve` made and could
+/// not finish, and gives back everything made for it -- `kept` too, the slot
+/// claimed to keep it in.
+fn abandon_child(kept: u64) {
+    let _ = call(syscall::INVOKE, CHILD, method::END, [0; 4]);
+    // `kept` first, if it holds a capability: reaping through `CHILD` revokes
+    // that one with it, and a dead reference still occupies its slot.
+    let _ = call(syscall::INVOKE, kept, method::DELETE, [0; 4]);
+    reap_domain(CHILD);
+    unclaim_domain_slot(kept);
+}
+
+/// Gives back a claim that nothing was put in.
+fn unclaim_domain_slot(slot: u64) {
+    if let Some(index) = domain_slot_index(slot) {
+        domain_held()[index] = DomainHold::Free;
+    }
+}
+
+/// Derives a capability to the domain in [`CHILD`] into `slot`, claimed for it.
+///
+/// Derived rather than moved, because there is no move. `DELETE` empties a slot
+/// — the "destroy everything derived from it" contract belongs to `REVOKE`,
+/// which is a different method — so the derived capability outlives the build
+/// slot it came from.
+fn keep_child(slot: u64) -> bool {
+    let derived = call(
+        syscall::INVOKE,
+        CHILD,
+        method::DERIVE,
+        // Every right the parent has, because this capability exists to end
+        // the domain and a derived one may not gain what its parent lacks.
+        // `rights` has no `ALL`; naming them is the honest spelling.
+        [
+            bhaskix_abi::rights::READ
+                | bhaskix_abi::rights::WRITE
+                | bhaskix_abi::rights::EXECUTE
+                | bhaskix_abi::rights::GRANT
+                | bhaskix_abi::rights::REVOKE
+                | bhaskix_abi::rights::DERIVE,
+            0,
+            slot,
+            0,
+        ],
+    )
+    .status
+        == status::OK;
+    if derived {
+        // **The peak is counted here, where a capability is really held** --
+        // not in `claim_domain_slot`, which also runs for a claim that is given
+        // back. A peak that counted reservations would say a capability was
+        // kept on exactly the boot where none was.
+        DOMAIN_PEAK.fetch_max(
+            domain_slots_held() as u64,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    derived
+}
+
+/// How many running processes' domains are held, for the boot report. One that
+/// is only waiting for its domain to end is not counted: the kernel's own count
+/// of domains ended and not reaped is what says whether those come back.
 fn domain_slots_held() -> usize {
-    domain_held().iter().filter(|taken| **taken).count()
+    domain_held()
+        .iter()
+        .filter(|hold| **hold == DomainHold::Kept)
+        .count()
 }
 
 /// The domain slots this program is holding a capability in.
 ///
 /// One accessor rather than an `unsafe` block in each of the four places that
 /// wants it, which is the shape `handles` and `incarnation` already use here.
-fn domain_held() -> &'static mut [bool; DOMAIN_SLOTS] {
+fn domain_held() -> &'static mut [DomainHold; DOMAIN_SLOTS] {
     // SAFETY: single-threaded by construction, as the note above.
     unsafe { &mut *core::ptr::addr_of_mut!(DOMAIN_HELD) }
 }
@@ -4315,20 +4445,9 @@ fn domain_held() -> &'static mut [bool; DOMAIN_SLOTS] {
 /// get a true answer to, and it needs no new mechanism to ask it.
 fn reclaim_domain_slots() {
     for index in 0..DOMAIN_SLOTS {
-        if !domain_held()[index] {
-            continue;
+        if domain_held()[index] != DomainHold::Free {
+            collect_domain_slot(index);
         }
-        let slot = DOMAIN_SLOT_FLOOR + index as u64;
-        let answer = call(syscall::INVOKE, slot, method::INFO, [0; 4]);
-        let ending = answer.args[0];
-        // Still running, so the capability is still wanted. A refusal is left
-        // alone too: a slot this program cannot ask about is not one it should
-        // silently drop, and `release_domain_slot` would delete a capability
-        // whose state it never learned.
-        if answer.status != status::OK || ending == 0 {
-            continue;
-        }
-        release_domain_slot(slot);
     }
 }
 
@@ -7690,6 +7809,9 @@ fn note_exit(domain: u32, exit: Exit) {
     let _ = processes.ended(pid, exit);
     child_ended(pid, parent);
     wake_waiter(parent);
+    // Again, because the lookup above published the slots as they were before
+    // this released them, and after the last process there is no next lookup.
+    trace_process();
 }
 
 /// **A child ended: what its parent is told** -- RFC 0099. Its exit signal,
@@ -8007,6 +8129,13 @@ fn answer_fork(
     {
         return Answer::error(-11); // EAGAIN
     }
+    // **Somewhere to keep the child, before there is one** -- RFC 0079. A
+    // hosted process this program cannot end is worse than one it never
+    // started. Claiming also gives back every domain that has ended since, so
+    // the `SPAWN` below finds the room.
+    let Some(kept) = claim_domain_slot() else {
+        return Answer::error(-11); // EAGAIN
+    };
 
     let made = call(
         syscall::INVOKE,
@@ -8015,6 +8144,7 @@ fn answer_fork(
         [CHILD, FORK_NAME_LOW, 0, 0],
     );
     if made.status != status::OK {
+        unclaim_domain_slot(kept);
         return Answer::error(-11); // EAGAIN
     }
     let child_domain = took_spawned(made.args[0]);
@@ -8048,79 +8178,39 @@ fn answer_fork(
     // would have recorded an exit and woken the parent's `wait4` while the
     // target kept running.
     //
-    // Derived rather than moved, because there is no move. `DELETE` empties a
-    // slot — the "destroy everything derived from it" contract belongs to
-    // `REVOKE`, which is a different method — so the derived capability
-    // outlives the build slot it came from.
-    //
-    // **`and_then`, not `filter`, and the difference is a leak.** `filter`
-    // drops the `Some` and leaves the slot marked held with nothing in it, so
-    // a fork whose derive failed would cost a slot for the rest of the boot.
-    // Found by arming this gate: forcing the derive to fail printed `2 held,
-    // peak 2` where it should have printed a peak of nothing kept.
-    let kept = claim_domain_slot().and_then(|slot| {
-        let derived = call(
-            syscall::INVOKE,
-            CHILD,
-            method::DERIVE,
-            // Every right the parent has, because this capability exists to
-            // end the domain and a derived one may not gain what its parent
-            // lacks. `rights` has no `ALL`; naming them is the honest spelling.
-            [
-                bhaskix_abi::rights::READ
-                    | bhaskix_abi::rights::WRITE
-                    | bhaskix_abi::rights::EXECUTE
-                    | bhaskix_abi::rights::GRANT
-                    | bhaskix_abi::rights::REVOKE
-                    | bhaskix_abi::rights::DERIVE,
-                0,
-                slot,
-                0,
-            ],
-        )
-        .status
-            == status::OK;
-        if !derived {
-            release_domain_slot(slot);
-            return None;
-        }
-        // **The peak is counted here, where a capability is really held** --
-        // not in `claim_domain_slot`, which also runs for the claim just
-        // released above. A peak that counted reservations would say a
-        // capability was kept on exactly the boot where none was.
-        DOMAIN_PEAK.fetch_max(
-            domain_slots_held() as u64,
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        Some(slot)
-    });
-    if kept.is_none() {
-        // **Ended here, while `CHILD` still names it.** Nowhere to keep the
-        // capability means nothing could ever stop this child, and a hosted
-        // process this program cannot end is worse than one it never started.
-        // After the `DELETE` below there would be no way to say so.
-        let _ = call(syscall::INVOKE, CHILD, method::END, [0; 4]);
-    }
-    let _ = call(syscall::INVOKE, CHILD, method::DELETE, [0; 4]);
-    let Some(kept) = kept else {
-        return Answer::error(-11); // EAGAIN
-    };
-    let _ = kept;
+    // **And a child that could not be built is ended here**, while `CHILD`
+    // still names it. Until 2026-12-25 only a failed keep ended it: a failed
+    // *build* answered its errno and left the domain alive, counted against
+    // this program's sixteen for the rest of the boot (CI run 915).
     let (copied, child_thread) = match outcome {
-        Ok(built) => built,
-        Err(errno) => return Answer::error(errno),
+        Ok(built) if keep_child(kept) => built,
+        Ok(_) => {
+            abandon_child(kept);
+            return Answer::error(-11); // EAGAIN
+        }
+        Err(errno) => {
+            abandon_child(kept);
+            return Answer::error(errno);
+        }
+    };
+    let _ = call(syscall::INVOKE, CHILD, method::DELETE, [0; 4]);
+    // From here the child runs, and what fails ends it through `kept`.
+    let end_kept = || {
+        let _ = call(syscall::INVOKE, kept, method::END, [0; 4]);
+        release_domain_slot(kept);
+        Answer::error(-11) // EAGAIN
     };
 
     // The record last, so that a child which fails to build leaves none.
     let generation = incarnation_of(child_domain);
     let Some(parent) = process_for(request.domain) else {
-        return Answer::error(-11);
+        return end_kept();
     };
     let pid = {
         // SAFETY: single-threaded by construction, as elsewhere here.
         let processes = processes();
         let Ok(pid) = processes.admit(parent.pid, child_domain, generation) else {
-            return Answer::error(-11);
+            return end_kept();
         };
         let parent = *parent;
         if let Some(child) = processes.by_pid_mut(pid) {
@@ -8186,9 +8276,9 @@ fn build_fork_child(
     tls: Option<u64>,
     child_tid: Option<(u64, u32)>,
 ) -> Result<(u64, u32), i64> {
-    const ENOMEM: i64 = -12;
-    if call(syscall::INVOKE, CHILD, method::PERSONALITY, [1, 0, 0, 0]).status != status::OK {
-        return Err(ENOMEM);
+    let tagged = call(syscall::INVOKE, CHILD, method::PERSONALITY, [1, 0, 0, 0]);
+    if tagged.status != status::OK {
+        return Err(refuse_fork(1, tagged.status));
     }
 
     // **The kernel copies the space** — RFC 0084. `MAKE_SPACE` and the region
@@ -8207,7 +8297,7 @@ fn build_fork_child(
     // line of it was written.
     let parent = handle_of(request.domain);
     if parent == NO_HANDLE {
-        return Err(ENOMEM);
+        return Err(refuse_fork(2, 0));
     }
     let done = call(
         syscall::INVOKE,
@@ -8216,7 +8306,7 @@ fn build_fork_child(
         [parent, 0, 0, 0],
     );
     if done.status != status::OK {
-        return Err(ENOMEM);
+        return Err(refuse_fork(3, done.status));
     }
     // Frames in the low thirty-two, regions above them, skipped at the top.
     // The bytes are what step 8 asks for and the only one of the three this
@@ -8244,7 +8334,7 @@ fn build_fork_child(
     // a hosted `MAP_FIXED` could take.
     let mut trampoline = process_for(request.domain)
         .and_then(|process| process.free_page(FORK_TRAMPOLINE_AT))
-        .ok_or(ENOMEM)?;
+        .ok_or_else(|| refuse_fork(4, 0))?;
     let mut placed = false;
     for _ in 0..FORK_TRAMPOLINE_TRIES {
         if map_at_eager(CHILD, trampoline, 1, PROT_READ_EXECUTE) {
@@ -8253,10 +8343,13 @@ fn build_fork_child(
         }
         trampoline = trampoline
             .checked_add(FORK_TRAMPOLINE_STRIDE)
-            .ok_or(ENOMEM)?;
+            .ok_or_else(|| refuse_fork(4, 0))?;
     }
-    if !placed || !copy_out_through(CHILD, trampoline, &code[..length]) {
-        return Err(ENOMEM);
+    if !placed {
+        return Err(refuse_fork(5, 0));
+    }
+    if !copy_out_through(CHILD, trampoline, &code[..length]) {
+        return Err(refuse_fork(6, 0));
     }
     // **`CLONE_CHILD_SETTID`** -- RFC 0096: the child's tid, which is its pid,
     // in the child's own copy of the word and before it runs. glibc reads that
@@ -8274,7 +8367,7 @@ fn build_fork_child(
         [trampoline, registers.rsp, 0, 0],
     );
     if started.status != status::OK {
-        return Err(ENOMEM);
+        return Err(refuse_fork(7, started.status));
     }
     // The nucleus's id plus one, as every badge from it will say.
     Ok((copied, started.args[0] as u32 + 1))
@@ -8373,6 +8466,15 @@ fn answer_execve(request: &PersonalityCall) -> (u64, Answer) {
     // A domain to become. The slot is this program's own scratch, and one at a
     // time is enough: this program has one thread, so no second exec can be in
     // flight while this one is between its first call and its last.
+    //
+    // **And somewhere to keep it, first**, as a fork's child: the process is
+    // this domain from now on, and a `kill` has to end this one.
+    let Some(kept) = claim_domain_slot() else {
+        if let Some(staged) = &staged {
+            release_file_slot(staged.slot);
+        }
+        return (REPLY_VALUE, Answer::error(-11)); // EAGAIN
+    };
     let made = call(
         syscall::INVOKE,
         CONTROL,
@@ -8380,6 +8482,10 @@ fn answer_execve(request: &PersonalityCall) -> (u64, Answer) {
         [CHILD, EXEC_NAME_LOW, 0, 0],
     );
     if made.status != status::OK {
+        unclaim_domain_slot(kept);
+        if let Some(staged) = &staged {
+            release_file_slot(staged.slot);
+        }
         // The envelope's allowance is spent, which is a real limit and not a
         // failure to be hidden: `EAGAIN` is what Linux answers when it cannot
         // make a process.
@@ -8401,6 +8507,15 @@ fn answer_execve(request: &PersonalityCall) -> (u64, Answer) {
         None => Err(-12), // ENOMEM
         Some(staged) => build_staged_image(staged, arguments).map(Some),
     };
+    // Kept, or the exec failed: a program that nothing could end is not
+    // started, as for `fork`.
+    let built = built.and_then(|strings| {
+        if keep_child(kept) {
+            Ok(strings)
+        } else {
+            Err(-11) // EAGAIN
+        }
+    });
     // The file handle outlives the build now, because the build is what reads
     // through it. Released here, on every path, so a refused exec does not
     // leave one of the thirty-two slots occupied.
@@ -8429,6 +8544,7 @@ fn answer_execve(request: &PersonalityCall) -> (u64, Answer) {
         if let Some(process) = process_for(request.domain) {
             let pid = process.pid;
             let from = process.domain;
+            let left = process.domain_slot;
             // **The capabilities go with the rows** — the defect filed on
             // 2026-08-30 and fixed here. This was `|_| {}`, so every
             // `FD_CLOEXEC` descriptor carried across an `execve` leaked one of
@@ -8449,13 +8565,26 @@ fn answer_execve(request: &PersonalityCall) -> (u64, Answer) {
                 process.image =
                     bhaskix_personality::process::Image::new(path, arguments, environment);
             }
+            // **The process is this domain now**, so this is the capability
+            // that ends it; the one to the domain it is leaving is given back
+            // once the reply below has ended that.
+            process.domain_slot = kept;
+            if left != 0 {
+                release_domain_slot(left);
+            }
             // The old domain's threads end with it; the new program's first
             // thread is numbered as the pid when it first asks -- RFC 0096.
             threads().forget_domain(from);
             trace_exec(pid, from, child);
         }
+        let _ = call(syscall::INVOKE, CHILD, method::DELETE, [0; 4]);
+    } else {
+        // **The domain made for a program that will not run is ended.** This
+        // deleted the capability and no more until 2026-12-25, so sixteen
+        // `execve`s of a file that is no program stopped every hosted process
+        // from starting another.
+        abandon_child(kept);
     }
-    let _ = call(syscall::INVOKE, CHILD, method::DELETE, [0; 4]);
     outcome
 }
 

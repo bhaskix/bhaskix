@@ -43,8 +43,11 @@ asm_budget = 3
 # rather than through a call, because that is what Linux hands a program at
 # entry. Reading it is the whole point of this program: an image built wrongly
 # is a bug that does not fail visibly, and something has to look.
+#
+# 28 on 2026-12-25, up one: the fourth argument register of the one `syscall`
+# block, for glibc's `clone`, whose tid word goes there.
 unsafe_budget_exact = true
-unsafe_budget = 27
+unsafe_budget = 28
 
 [profile.release]
 panic = "abort"

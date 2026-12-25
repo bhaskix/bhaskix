@@ -15953,6 +15953,32 @@ fn adapter_fault_log() -> [(u64, u64); 4] {
     log
 }
 
+/// The adapter's refused-fork record -- `report::FORK_REFUSED_AT`.
+fn adapter_fork_refusals() -> [u64; bhaskix_personality::report::FORK_REFUSED_WORDS] {
+    const WORDS: usize = bhaskix_personality::report::FORK_REFUSED_WORDS;
+    const FIRST_WORD: usize = bhaskix_personality::report::FORK_REFUSED_AT / 8;
+    let mut record = [0u64; WORDS];
+    let page = ADAPTER_REPORT.load(core::sync::atomic::Ordering::Acquire);
+    if page == u64::MAX {
+        return record;
+    }
+    let mut at = 0usize;
+    let _ = shared::drain_into(
+        shared::MemoryId::from_u64(page),
+        (FIRST_WORD + WORDS) * 8,
+        &mut |chunk: &[u8]| {
+            for word in chunk.as_chunks::<8>().0 {
+                if let Some(entry) = at.checked_sub(FIRST_WORD).and_then(|i| record.get_mut(i)) {
+                    *entry = u64::from_le_bytes(*word);
+                }
+                at += 1;
+            }
+            chunk.len()
+        },
+    );
+    record
+}
+
 fn adapter_fork_record() -> (u64, u64) {
     let page = ADAPTER_REPORT.load(core::sync::atomic::Ordering::Acquire);
     if page == u64::MAX {
@@ -16974,6 +17000,27 @@ fn killed_domain_gives_its_socket_back(hhdm_base: u64, cpus: u32) -> bool {
         bhaskix_abi::adapter::DOMAIN_COUNT,
         record[7]
     );
+    // **And the domains themselves**, which is what the number above cannot
+    // say: a capability given back is not a domain given back, and until
+    // 2026-12-25 every process that ended kept its slot in the machine's table.
+    let (given_back, waiting) = domain::reaped_and_waiting();
+    println!(
+        "    domains reaped  {given_back} given back by whoever made them; {waiting} ended and still \
+         waiting to be"
+    );
+    // Which step refused a fork's child, if one was: they all answer `ENOMEM`.
+    let [refused, last] = adapter_fork_refusals();
+    if refused > 0 {
+        let step = bhaskix_personality::report::FORK_STEPS
+            .get((last >> 32) as usize)
+            .copied()
+            .unwrap_or("a step with no name");
+        println!(
+            "    fork refused    {refused} time(s) for want of something; the last at {step}, \
+             status {}",
+            last & 0xffff_ffff
+        );
+    }
     if held_it && reaped && same_slot && bound_again {
         println!(
             "    socket reclaim a domain killed while holding a bound socket gave it back: the \
@@ -22399,11 +22446,11 @@ fn start_linux_domain(cpu: u32, hhdm_base: u64) -> Result<(), &'static str> {
     // **An envelope that allows children**, which is what `execve` needs — RFC
     // 0033 step 5. A hosted process that execs becomes a *new* domain, and the
     // adapter is what creates it, so the authority to create domains is the
-    // adapter's and the *number* of them is this envelope's. Sixteen, and the
-    // number is a limit rather than a guess: an exec'd domain is not reaped
-    // until `wait4` exists to reap it (RFC 0033 step 9), so this is also how
-    // many execs a boot may serve before the seventeenth is refused. A refusal
-    // a hosted program can see beats a machine that quietly stops working.
+    // adapter's and the *number* of them is this envelope's. Sixteen **at
+    // once**: a domain that ends gives its place back, and since 2026-12-25 one
+    // made for a `fork` or an `execve` that failed is ended rather than left
+    // counted here for the boot. A refusal a hosted program can see beats a
+    // machine that quietly stops working.
     let realm = domain::create(
         "linux",
         domain::ResourceEnvelope::new().max_child_domains(16),

@@ -212,6 +212,21 @@ program or ended, as on Linux. Checked by the project's own tests -- no program
 in this guide starts one. `sh` still turns job control off, saying `can't access
 tty` above.
 
+**How many commands one boot can run.** Until 2026-12-25 the forty-fifth
+command like `uname` was refused, `sh: can't fork: Resource temporarily
+unavailable`, and so was every one after it: a program that ended kept its place
+in the machine's table. It is given back now. What still runs out is memory,
+because the kernel does not yet free the pages of a program that has ended: on
+a machine with 256 MB the ninety-fifth was refused, `sh: can't fork: Cannot
+allocate memory`; with 1 GB, 200 in a row ran. Restarting the machine gives the
+memory back.
+
+**Pipes between commands do not work at this prompt yet.** `echo a | while read
+l; do echo got-$l; done` prints `sh: write error: Bad file descriptor` or
+nothing (measured 2026-12-25): `bin/linuxd` does not count the copies of a
+pipe's ends that `fork` and `dup` make, so the pipe is closed when the shell
+closes its own.
+
 Until 2026-10-20 `sh` did not even get that far: the kernel put it down two
 seconds after starting it, at its second prompt, which a person reading the
 first answer always reached. It now runs until `exit`, and the project's own

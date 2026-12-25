@@ -3834,10 +3834,10 @@ pub fn exit() -> ! {
     } else {
         None
     };
-    if let Some(domain) = my_domain
-        && domain_thread_departs(domain)
-    {
-        crate::domain::ended_by_last_thread(crate::domain::DomainId::from_u32(domain));
+    if let Some(domain) = my_domain {
+        domain_thread_leaves(domain, || {
+            crate::domain::ended_by_last_thread(crate::domain::DomainId::from_u32(domain));
+        });
     }
 
     // Taken out of whatever it was waiting on, before the runqueue lock below.
@@ -5786,6 +5786,40 @@ fn domain_thread_arrives(domain: u32) {
     }
 }
 
+/// Endings under way, per domain slot -- see [`while_leaving`].
+static DOMAIN_DEPARTURES: [core::sync::atomic::AtomicU32; crate::domain::MAX_DOMAINS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::domain::MAX_DOMAINS];
+
+/// Runs `leave` with slot `domain` counted in [`threads_counted_in`], so that
+/// `domain::create_under` gives it to nobody until `leave` returns.
+pub fn while_leaving<T>(domain: u32, leave: impl FnOnce() -> T) -> T {
+    let departures = DOMAIN_DEPARTURES.get(domain as usize);
+    if let Some(count) = departures {
+        count.fetch_add(1, Ordering::AcqRel);
+    }
+    let left = leave();
+    if let Some(count) = departures {
+        count.fetch_sub(1, Ordering::AcqRel);
+    }
+    left
+}
+
+/// Records a thread leaving `domain`, and runs `end` if it was the last —
+/// **with the slot still counted against until `end` returns**.
+///
+/// The count reaching zero is what lets the slot be given away, and a thread
+/// knows its domain by slot alone. So a last thread that dropped the count and
+/// *then* ended the domain could end the next one, where something else --
+/// `exit_group`, a `kill` -- had ended its own already. Found by reading,
+/// 2026-12-25; not observed.
+fn domain_thread_leaves(domain: u32, end: impl FnOnce()) {
+    while_leaving(domain, || {
+        if domain_thread_departs(domain) {
+            end();
+        }
+    });
+}
+
 /// Records a thread leaving `domain`, at exit: true exactly once — for the
 /// thread whose departure left the domain empty.
 fn domain_thread_departs(domain: u32) -> bool {
@@ -5811,11 +5845,20 @@ fn domain_thread_departs(domain: u32) -> bool {
 /// the fault handler then found the domain's Linux tag cleared and
 /// delivered no signal -- `delivered 0`, with the handler demonstrably
 /// installed. `domain::create_under` uses this to refuse such a slot.
+///
+/// **An ending still under way counts too** -- see [`while_leaving`]. The live
+/// count is read first, and the order is
+/// what makes it sound: a reader that sees the decrement also sees the
+/// departure recorded before it, or its end.
 #[must_use]
 pub fn threads_counted_in(domain: u32) -> u32 {
-    DOMAIN_LIVE_THREADS
-        .get(domain as usize)
-        .map_or(0, |count| count.load(Ordering::Relaxed))
+    let read = |counts: &[core::sync::atomic::AtomicU32]| {
+        counts
+            .get(domain as usize)
+            .map_or(0, |count| count.load(Ordering::Acquire))
+    };
+    let live = read(&DOMAIN_LIVE_THREADS);
+    live + read(&DOMAIN_DEPARTURES)
 }
 
 /// How many threads still exist in `domain`, in any state but `Finished`.
@@ -6973,6 +7016,24 @@ mod tests {
             service[0],
             service[1]
         );
+    }
+
+    /// A slot must not look free while the last thread out of it is ending its
+    /// domain: the id it ends by would name whoever had taken the slot.
+    #[test]
+    fn a_slot_is_not_free_until_the_last_thread_out_has_ended_it() {
+        // The table's last slot, which no other test here creates a domain in.
+        let slot = crate::domain::MAX_DOMAINS as u32 - 1;
+        assert_eq!(threads_counted_in(slot), 0);
+        domain_thread_arrives(slot);
+        domain_thread_arrives(slot);
+        domain_thread_leaves(slot, || panic!("one thread is still there"));
+        assert_eq!(threads_counted_in(slot), 1);
+
+        let mut counted_while_ending = 0;
+        domain_thread_leaves(slot, || counted_while_ending = threads_counted_in(slot));
+        assert_ne!(counted_while_ending, 0, "free before its domain had ended");
+        assert_eq!(threads_counted_in(slot), 0, "and free after");
     }
 
     #[test]

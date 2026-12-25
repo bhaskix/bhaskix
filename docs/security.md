@@ -396,6 +396,12 @@ We will not pretend to cover these. Each has a note on whether it becomes in-sco
 > the same day (TRACKER §3), and the test went red, as it should, when the adapter was given the
 > disk's root in place of `sub`.
 >
+> **Corrected 2026-12-25: a supervisor handle outlived its domain.** It names a slot in the
+> kernel's table and no generation, and nothing revoked it when the domain was over, so until the
+> next *hosted* domain took the slot it named whoever did -- a native service included -- with every
+> right. Found by reading; not seen used. Reaping a domain, or ending one nobody will reap, now
+> revokes every capability that names its slot before the slot can be given away.
+>
 > The list, in full, as of 2026-08-20: one endpoint, three pages, a write-only console, sixteen
 > notifications, `DomainControl` within a sixteen-domain envelope, one directory, and a supervisor
 > handle per hosted domain. **Every increase on that list is a decision, and each one is recorded in

@@ -4581,6 +4581,60 @@ else
     status=1
 fi
 
+# **What a hosted process leaves behind when it fails, ends or is killed**
+# (2026-12-25). `/hosted` asks, so these run where a filesystem holds it.
+#
+# Found from one CI boot (run 915): BusyBox's fork answered ENOMEM and the
+# adapter was left holding a domain. Behind it: a failed `fork` or `execve`
+# never ended the domain it had made, an ended one was never given back -- the
+# forty-fifth command at a BusyBox prompt was refused, and every one after it --
+# and `kill` of a process that had `execve`d ended the domain it had left.
+if grep -qE "hosted exec +skipped" "$LOG" \
+    || grep -qF "fs domain      no block service on this machine" "$LOG"; then
+    pass "no filesystem service on this machine, so /hosted never ran its process checks"
+else
+    for asked in "exec:8" "fork:14"; do
+        if grep -qF "hosted failed ${asked%%:*} ok: 20 in a row answered errno ${asked##*:}" "$LOG"; then
+            pass "a hosted ${asked%%:*} that fails leaves no domain behind: 20 in a row, each refused for its own reason"
+        else
+            fail "failed ${asked%%:*}s used up the adapter's domains: $(grep -aoE "hosted failed ${asked%%:*} .{0,60}" "$LOG" | head -1)"
+            status=1
+        fi
+    done
+    # Two lines and the second is the test: `kill` and `wait4` both answered as
+    # though the program had ended while it ran on.
+    if grep -qF "hosted linger STILL RUNNING" "$LOG"; then
+        fail "kill of a process that had execve'd said it ended and the program ran on"
+        status=1
+    elif grep -qE "hosted kill exec said: status 9([^0-9]|$)" "$LOG"; then
+        pass "kill ended the program a forked process had become by execve, and wait4 said signal 9"
+    else
+        fail "kill of a process that had execve'd was not tested: $(grep -aoE 'hosted kill exec .{0,80}' "$LOG" | head -1)"
+        status=1
+    fi
+    if grep -qF "hosted many ok: 64 processes forked, ended and collected" "$LOG"; then
+        pass "64 hosted processes one after another: an ended one gives its domain back"
+    else
+        fail "ended hosted processes keep their domains: $(grep -aoE 'hosted many .{0,80}' "$LOG" | head -1)"
+        status=1
+    fi
+    # The kernel's own count, which no answer the adapter gives can stand in
+    # for. A handful may be waiting: the last to end are given back when the
+    # next process is made or ends.
+    reaped=$(grep -aoE "domains reaped +[0-9]+ given back by whoever made them; [0-9]+ ended" "$LOG" | tail -1)
+    if [[ $reaped =~ reaped\ +([0-9]+)\ .*\;\ ([0-9]+)\ ended ]] \
+        && (( BASH_REMATCH[1] >= 100 && BASH_REMATCH[2] <= 8 )); then
+        pass "the kernel had ${BASH_REMATCH[1]} domains given back, and ${BASH_REMATCH[2]} ended and waiting"
+    else
+        fail "ended domains are not given back: ${reaped:-the boot report did not say}"
+        status=1
+    fi
+    if grep -qE "fork refused +[0-9]+ time" "$LOG"; then
+        fail "a hosted fork was refused for want of something: $(grep -aoE 'fork refused .{0,110}' "$LOG" | head -1)"
+        status=1
+    fi
+fi
+
 # RFC 0033 step 4: a pid is invented by the adapter and is **not** the domain
 # id. The claim a coincidence cannot satisfy is the one gated here: two hosted
 # programs that ran in the *same domain slot* were given **different** pids.
